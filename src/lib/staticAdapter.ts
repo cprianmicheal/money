@@ -1121,7 +1121,7 @@ export async function handleStaticApiRequest<T>(
     return { ...r, clientName: u?.fullName, clientCode: u?.clientCode, clientEmail: u?.email, clientPhone: u?.phone };
   };
 
-  if (method === 'GET' && cleanPath === '/api/admin/overview') {
+  const buildAdminOverview = () => {
     const stats: AdminOverviewStats = {
       totalClients: store.users.length,
       activeClients: store.users.filter((u) => u.accountStatus === 'active').length,
@@ -1160,7 +1160,49 @@ export async function handleStaticApiRequest<T>(
       recentLogs: store.auditLogs.slice(0, 12),
       dailyChart,
       statusBreakdown,
+    };
+  };
+
+  if (method === 'GET' && cleanPath === '/api/admin/bootstrap') {
+    const nowIso = new Date().toISOString();
+    return {
+      overview: buildAdminOverview(),
+      clients: store.users.map(clientWithBal),
+      loadingRequests: store.loadingRequests.map(enrichLr),
+      withdrawalRequests: store.withdrawalRequests.map(enrichWr),
+      transactions: store.transactions.map(enrichTx),
+      recoveryRequests: store.recoveryRequests,
+      activities: store.demoActivities,
+      securitySummary: {
+        activeAdminSessions: store.sessions.filter((s) => s.subjectType === 'admin' && s.expiresAt > nowIso).length,
+        activeClientSessions: store.sessions.filter((s) => s.subjectType === 'client' && s.expiresAt > nowIso).length,
+        lockoutsActive: 0,
+      },
+      logs: store.auditLogs.slice(0, 150),
+      feeSettings: store.platformSettings || defaultPlatformSettings(),
+      feePayments: store.feePayments.map((fp) => {
+        const u = store.users.find((x) => x.id === fp.userId);
+        return {
+          ...fp,
+          clientName: u?.fullName,
+          clientCode: u?.clientCode,
+          clientEmail: u?.email,
+        };
+      }),
+      inquiries: store.contactInquiries.map((ci) => {
+        const u = store.users.find((x) => x.id === ci.userId);
+        return {
+          ...ci,
+          clientName: u?.fullName,
+          clientCode: u?.clientCode,
+          clientEmail: u?.email,
+        };
+      }),
     } as T;
+  }
+
+  if (method === 'GET' && cleanPath === '/api/admin/overview') {
+    return buildAdminOverview() as T;
   }
 
   if (method === 'GET' && cleanPath === '/api/admin/clients') {

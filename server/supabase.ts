@@ -175,6 +175,7 @@ const SYNC_TABLES: readonly TableSpec[] = [
 let cachedClient: SupabaseClient | null = null;
 let cachedConfigKey = '';
 let hydrationPromise: Promise<void> | null = null;
+let lastHydratedAt = 0;
 let syncQueue: Promise<void> = Promise.resolve();
 
 function normalizeSupabaseUrl(raw: string): string | null {
@@ -302,9 +303,16 @@ export async function checkSupabaseHealth(): Promise<{
   }
 }
 
-export async function ensureSupabaseHydrated(db: DatabaseSync): Promise<void> {
+export async function ensureSupabaseHydrated(
+  db: DatabaseSync,
+  options?: { refreshIfOlderThanMs?: number }
+): Promise<void> {
   if (!isSupabaseConfigured()) return;
-  if (!hydrationPromise) {
+  const maxAgeMs = options?.refreshIfOlderThanMs;
+  const shouldRefresh =
+    typeof maxAgeMs === 'number' && maxAgeMs > 0 && lastHydratedAt > 0 && Date.now() - lastHydratedAt > maxAgeMs;
+
+  if (!hydrationPromise || shouldRefresh) {
     hydrationPromise = (async () => {
       const client = getSupabaseAdminClient();
       if (!client) return;
@@ -329,12 +337,13 @@ export async function ensureSupabaseHydrated(db: DatabaseSync): Promise<void> {
           db.exec('PRAGMA foreign_keys = OFF');
           db.exec('BEGIN IMMEDIATE');
           try {
+            const nowIso = new Date().toISOString();
             for (const spec of SYNC_TABLES) {
               const rows = fetched.get(spec.name) || [];
-              if (spec.pruneMissing || spec.name === 'platform_settings') {
-                if (rows.length > 0 || spec.name === 'sessions') {
-                  db.prepare(`DELETE FROM "${spec.name}"`).run();
-                }
+              if (spec.name === 'sessions') {
+                db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(nowIso);
+              } else if ((spec.pruneMissing || spec.name === 'platform_settings') && rows.length > 0) {
+                db.prepare(`DELETE FROM "${spec.name}"`).run();
               }
               if (rows.length === 0) continue;
 
@@ -378,12 +387,55 @@ export async function ensureSupabaseHydrated(db: DatabaseSync): Promise<void> {
             }
           }
         }
+
+        lastHydratedAt = Date.now();
       } catch (err) {
         console.warn('Supabase startup hydration warning:', err instanceof Error ? err.message : err);
       }
     })();
   }
   return hydrationPromise;
+}
+
+export async function lookupSessionInSupabase(
+  db: DatabaseSync,
+  tokenHash: string,
+  expectedType: 'client' | 'admin'
+): Promise<{ subject_id: number; subject_email: string } | null> {
+  const client = getSupabaseAdminClient();
+  if (!client) return null;
+  try {
+    const nowIso = new Date().toISOString();
+    const { data, error } = await client
+      .from('sessions')
+      .select('id, token_hash, subject_type, subject_id, subject_email, expires_at, created_at')
+      .eq('token_hash', tokenHash)
+      .eq('subject_type', expectedType)
+      .gt('expires_at', nowIso)
+      .maybeSingle();
+
+    if (error || !data) return null;
+
+    db.prepare(
+      `INSERT OR REPLACE INTO sessions (id, token_hash, subject_type, subject_id, subject_email, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      Number(data.id),
+      String(data.token_hash),
+      String(data.subject_type),
+      Number(data.subject_id),
+      String(data.subject_email),
+      String(data.expires_at),
+      String(data.created_at)
+    );
+
+    return {
+      subject_id: Number(data.subject_id),
+      subject_email: String(data.subject_email),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function syncDatabaseToSupabase(db: DatabaseSync): Promise<void> {

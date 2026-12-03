@@ -332,47 +332,48 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
 
   const loadAllAdminData = async () => {
     try {
-      const [ov, cl, lr, wr, tx, rr, dm, sec, lg, fs, fp, ci] = await Promise.all([
-        apiRequest<OverviewPayload>('/api/admin/overview', { token }),
-        apiRequest<{ clients: ClientWithBalances[] }>('/api/admin/clients', { token }),
-        apiRequest<{ loadingRequests: LoadingRequestRecord[] }>('/api/admin/loading-requests', { token }),
-        apiRequest<{ withdrawalRequests: WithdrawalRequestRecord[] }>('/api/admin/withdrawal-requests', { token }),
-        apiRequest<{ transactions: TransactionRecord[] }>('/api/admin/transactions', { token }),
-        apiRequest<{ recoveryRequests: PasswordRecoveryRequestRecord[] }>('/api/admin/recovery-requests', { token }),
-        apiRequest<{ activities: DemoActivityRecord[] }>('/api/admin/demo-activities', { token }),
-        apiRequest<SecuritySummaryPayload>('/api/admin/security-summary', { token }),
-        apiRequest<{ logs: AdminActivityLogRecord[] }>('/api/admin/audit-logs', { token }),
-        apiRequest<{ feeSettings: PlatformFeeSettings }>('/api/admin/fee-settings', { token }),
-        apiRequest<{ feePayments: WithdrawalFeePaymentRecord[] }>('/api/admin/fee-payments', { token }),
-        apiRequest<{ inquiries: AdminContactInquiryRecord[] }>('/api/admin/contact-inquiries', { token }),
-      ]);
-      setOverview(ov);
-      setClients(cl.clients);
-      setLoadingRequests(lr.loadingRequests);
-      setWithdrawalRequests(wr.withdrawalRequests);
-      setTransactions(tx.transactions);
-      setRecoveryRequests(rr.recoveryRequests);
-      setDemoActivities(dm.activities);
-      setSecuritySummary(sec);
-      setAuditLogs(lg.logs);
-      setFeeSettings(fs.feeSettings);
-      setFeePayments(fp.feePayments);
-      setContactInquiries(ci.inquiries);
-      if (!feeFormInitializedRef.current && fs.feeSettings) {
+      const boot = await apiRequest<{
+        overview: OverviewPayload;
+        clients: ClientWithBalances[];
+        loadingRequests: LoadingRequestRecord[];
+        withdrawalRequests: WithdrawalRequestRecord[];
+        transactions: TransactionRecord[];
+        recoveryRequests: PasswordRecoveryRequestRecord[];
+        activities: DemoActivityRecord[];
+        securitySummary: SecuritySummaryPayload;
+        logs: AdminActivityLogRecord[];
+        feeSettings: PlatformFeeSettings;
+        feePayments: WithdrawalFeePaymentRecord[];
+        inquiries: AdminContactInquiryRecord[];
+      }>('/api/admin/bootstrap', { token });
+
+      setOverview(boot.overview);
+      setClients(boot.clients);
+      setLoadingRequests(boot.loadingRequests);
+      setWithdrawalRequests(boot.withdrawalRequests);
+      setTransactions(boot.transactions);
+      setRecoveryRequests(boot.recoveryRequests);
+      setDemoActivities(boot.activities);
+      setSecuritySummary(boot.securitySummary);
+      setAuditLogs(boot.logs);
+      setFeeSettings(boot.feeSettings);
+      setFeePayments(boot.feePayments);
+      setContactInquiries(boot.inquiries);
+      if (!feeFormInitializedRef.current && boot.feeSettings) {
         feeFormInitializedRef.current = true;
-        setFeeUsdInput(String(Number((fs.feeSettings.withdrawalFeeCents / 100).toFixed(2))));
-        setFeeBtcWalletInput(fs.feeSettings.feeBitcoinWallet || '');
-        setFeeGiftInstructionsInput(fs.feeSettings.feeGiftCardInstructions || '');
-        setAdminContactEmailInput(fs.feeSettings.adminContactEmail || '');
-        setAdminContactHandleInput(fs.feeSettings.adminContactHandle || '');
-        setAdminContactNoteInput(fs.feeSettings.adminContactNote || '');
+        setFeeUsdInput(String(Number((boot.feeSettings.withdrawalFeeCents / 100).toFixed(2))));
+        setFeeBtcWalletInput(boot.feeSettings.feeBitcoinWallet || '');
+        setFeeGiftInstructionsInput(boot.feeSettings.feeGiftCardInstructions || '');
+        setAdminContactEmailInput(boot.feeSettings.adminContactEmail || '');
+        setAdminContactHandleInput(boot.feeSettings.adminContactHandle || '');
+        setAdminContactNoteInput(boot.feeSettings.adminContactNote || '');
       }
       setBannerError(null);
-      if (cl.clients.length > 0 && notifUserId === 0) {
-        setNotifUserId(cl.clients[0].id);
+      if (boot.clients.length > 0 && notifUserId === 0) {
+        setNotifUserId(boot.clients[0].id);
       }
-      if (cl.clients.length > 0 && dashLoadClientId === 0) {
-        setDashLoadClientId(cl.clients[0].id);
+      if (boot.clients.length > 0 && dashLoadClientId === 0) {
+        setDashLoadClientId(boot.clients[0].id);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {

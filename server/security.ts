@@ -33,6 +33,100 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+let cachedFallbackSigningKey: Buffer | null = null;
+
+function getSessionSigningKey(): Buffer {
+  const explicit = process.env.SESSION_SECRET?.trim();
+  if (explicit) {
+    return crypto.createHash('sha256').update(`cash-session:${explicit}`).digest();
+  }
+  const serverEnvMaterial = [
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '',
+    process.env.DATABASE_URL?.trim() || '',
+    process.env.ADMIN_PASSWORD?.trim() || '',
+    process.env.VERCEL_PROJECT_ID?.trim() || '',
+  ]
+    .filter(Boolean)
+    .join('|');
+
+  if (serverEnvMaterial.length > 0) {
+    return crypto.createHmac('sha256', 'cash-serverless-session-v1').update(serverEnvMaterial).digest();
+  }
+
+  if (!cachedFallbackSigningKey) {
+    cachedFallbackSigningKey = crypto.randomBytes(32);
+  }
+  return cachedFallbackSigningKey;
+}
+
+export interface SignedSessionPayload {
+  t: 'client' | 'admin';
+  id: number;
+  e: string;
+  exp: number;
+  jti: string;
+}
+
+export function signSessionToken(input: {
+  subjectType: 'client' | 'admin';
+  subjectId: number;
+  subjectEmail: string;
+  expiresAtMs: number;
+}): string {
+  const payload: SignedSessionPayload = {
+    t: input.subjectType,
+    id: input.subjectId,
+    e: input.subjectEmail,
+    exp: input.expiresAtMs,
+    jti: crypto.randomBytes(12).toString('hex'),
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSigningKey()).update(encodedPayload).digest('base64url');
+  return `cash1.${encodedPayload}.${sig}`;
+}
+
+export function verifySignedSessionToken(
+  token: string,
+  expectedType: 'client' | 'admin'
+): { subjectId: number; subjectEmail: string; expiresAtMs: number } | null {
+  if (!token.startsWith('cash1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encodedPayload, providedSig] = parts;
+  if (!encodedPayload || !providedSig) return null;
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSigningKey())
+      .update(encodedPayload)
+      .digest('base64url');
+    const providedBuf = Buffer.from(providedSig, 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+      return null;
+    }
+
+    const parsed = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as Partial<SignedSessionPayload>;
+    if (
+      parsed.t !== expectedType ||
+      typeof parsed.id !== 'number' ||
+      typeof parsed.e !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+
+    return {
+      subjectId: parsed.id,
+      subjectEmail: parsed.e,
+      expiresAtMs: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function generateUniqueRef(prefix: string): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const randomPart = crypto.randomBytes(4).toString('hex').toUpperCase();

@@ -33,22 +33,28 @@ import {
   constantTimeEqual,
   createRateLimiter,
   generateNumericCode,
-  generateSessionToken,
   generateUniqueRef,
   hashPassword,
   hashToken,
+  signSessionToken,
   verifyPassword,
+  verifySignedSessionToken,
 } from './server/security.ts';
 import { attachWebSocketServer, broadcastAllClients, notifyAdminSockets, notifyClientSocket } from './server/realtime.ts';
-import { checkSupabaseHealth, ensureSupabaseHydrated, syncDatabaseToSupabase } from './server/supabase.ts';
+import {
+  checkSupabaseHealth,
+  ensureSupabaseHydrated,
+  lookupSessionInSupabase,
+  syncDatabaseToSupabase,
+} from './server/supabase.ts';
 import { evaluatePasswordStrength } from './src/shared/passwordPolicy.ts';
 import type { ClientUser, PayoutAccountType, RequestStatus } from './src/shared/types.ts';
 
 import crypto from 'node:crypto';
 dotenv.config();
 
-export async function ensureBackendReady(): Promise<void> {
-  await ensureSupabaseHydrated(db);
+export async function ensureBackendReady(options?: { refreshIfOlderThanMs?: number }): Promise<void> {
+  await ensureSupabaseHydrated(db, options);
 }
 
 export async function syncBackendToSupabase(): Promise<void> {
@@ -127,7 +133,13 @@ const isServerlessRuntime = Boolean(
   process.env.VERCEL || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
 );
 app.use('/api', (req, res, next) => {
-  ensureBackendReady()
+  const isRead = req.method.toUpperCase() === 'GET';
+  const readyPromise =
+    isServerlessRuntime && isRead
+      ? ensureBackendReady({ refreshIfOlderThanMs: 4000 })
+      : ensureBackendReady();
+
+  readyPromise
     .then(() => {
       if (!isServerlessRuntime && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method.toUpperCase())) {
         res.on('finish', () => {
@@ -170,26 +182,37 @@ function extractBearerToken(req: Request): string | null {
   return token.length > 0 ? token : null;
 }
 
+const revokedTokenHashes = new Set<string>();
+
 function createSession(subjectType: 'client' | 'admin', subjectId: number, subjectEmail: string, ttlHours: number): string {
-  const rawToken = generateSessionToken();
-  const tokenHash = hashToken(rawToken);
   const now = new Date();
-  const expires = new Date(now.getTime() + ttlHours * 60 * 60 * 1000);
+  const expiresAtMs = now.getTime() + ttlHours * 60 * 60 * 1000;
+  const rawToken = signSessionToken({
+    subjectType,
+    subjectId,
+    subjectEmail,
+    expiresAtMs,
+  });
+  const tokenHash = hashToken(rawToken);
   db.prepare(
     `INSERT INTO sessions (token_hash, subject_type, subject_id, subject_email, expires_at, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(tokenHash, subjectType, subjectId, subjectEmail, expires.toISOString(), now.toISOString());
+  ).run(tokenHash, subjectType, subjectId, subjectEmail, new Date(expiresAtMs).toISOString(), now.toISOString());
   return rawToken;
 }
 
-function requireClient(req: AuthedClientRequest, res: Response, next: NextFunction) {
+async function requireClient(req: AuthedClientRequest, res: Response, next: NextFunction) {
   const token = extractBearerToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Authentication required.' });
   }
   const tokenHash = hashToken(token);
+  if (revokedTokenHashes.has(tokenHash)) {
+    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+  }
+
   const nowIso = new Date().toISOString();
-  const session = db
+  let session = db
     .prepare(
       `SELECT subject_id FROM sessions
        WHERE token_hash = ? AND subject_type = 'client' AND expires_at > ?`
@@ -197,10 +220,29 @@ function requireClient(req: AuthedClientRequest, res: Response, next: NextFuncti
     .get(tokenHash, nowIso) as { subject_id: number } | undefined;
 
   if (!session) {
+    const remoteSession = await lookupSessionInSupabase(db, tokenHash, 'client');
+    if (remoteSession) {
+      session = { subject_id: remoteSession.subject_id };
+    }
+  }
+
+  let subjectId: number | null = session ? Number(session.subject_id) : null;
+  if (subjectId === null) {
+    const signed = verifySignedSessionToken(token, 'client');
+    if (signed) {
+      subjectId = signed.subjectId;
+    }
+  }
+
+  if (subjectId === null) {
     return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
   }
 
-  const user = getClientById(Number(session.subject_id));
+  let user = getClientById(subjectId);
+  if (!user) {
+    await ensureBackendReady({ refreshIfOlderThanMs: 1 });
+    user = getClientById(subjectId);
+  }
   if (!user) {
     return res.status(401).json({ error: 'Account not found.' });
   }
@@ -220,19 +262,37 @@ function requireActiveClient(req: AuthedClientRequest, res: Response, next: Next
   return next();
 }
 
-function requireAdmin(req: AuthedAdminRequest, res: Response, next: NextFunction) {
+async function requireAdmin(req: AuthedAdminRequest, res: Response, next: NextFunction) {
   const token = extractBearerToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Admin authentication required.' });
   }
   const tokenHash = hashToken(token);
+  if (revokedTokenHashes.has(tokenHash)) {
+    return res.status(401).json({ error: 'Admin session expired or invalid.' });
+  }
+
   const nowIso = new Date().toISOString();
-  const session = db
+  let session = db
     .prepare(
       `SELECT subject_id, subject_email FROM sessions
        WHERE token_hash = ? AND subject_type = 'admin' AND expires_at > ?`
     )
     .get(tokenHash, nowIso) as { subject_id: number; subject_email: string } | undefined;
+
+  if (!session) {
+    const remoteSession = await lookupSessionInSupabase(db, tokenHash, 'admin');
+    if (remoteSession) {
+      session = remoteSession;
+    }
+  }
+
+  if (!session) {
+    const signed = verifySignedSessionToken(token, 'admin');
+    if (signed) {
+      session = { subject_id: signed.subjectId, subject_email: signed.subjectEmail };
+    }
+  }
 
   if (!session) {
     return res.status(401).json({ error: 'Admin session expired or invalid.' });
@@ -438,7 +498,9 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
 app.post('/api/auth/logout', (req: AuthedClientRequest, res) => {
   const token = extractBearerToken(req);
   if (token) {
-    db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(hashToken(token));
+    const tokenHash = hashToken(token);
+    revokedTokenHashes.add(tokenHash);
+    db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
   }
   return res.json({ ok: true });
 });
@@ -1351,6 +1413,7 @@ app.post('/api/admin/login', authLimiter, (req, res) => {
 
 app.post('/api/admin/logout', requireAdmin, (req: AuthedAdminRequest, res) => {
   if (req.sessionTokenHash) {
+    revokedTokenHashes.add(req.sessionTokenHash);
     db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(req.sessionTokenHash);
   }
   return res.json({ ok: true });
@@ -1358,7 +1421,7 @@ app.post('/api/admin/logout', requireAdmin, (req: AuthedAdminRequest, res) => {
 
 // ---------- ADMIN DASHBOARD & OPERATIONS ----------
 
-app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+function buildAdminOverviewPayload() {
   const stats = getAdminOverviewStats();
   const recentClients = getAllClientsWithBalances().slice(0, 6);
 
@@ -1399,7 +1462,7 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
   const dailyChart = getAdminChartSeries(7);
   const statusBreakdown = getAdminStatusBreakdown();
 
-  return res.json({
+  return {
     stats,
     recentClients,
     recentLoading,
@@ -1408,7 +1471,123 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     recentLogs,
     dailyChart,
     statusBreakdown,
+  };
+}
+
+app.get('/api/admin/bootstrap', requireAdmin, (_req, res) => {
+  const overview = buildAdminOverviewPayload();
+  const clients = getAllClientsWithBalances();
+  const loadingRequests = (
+    db
+      .prepare(
+        `SELECT lr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+         FROM loading_requests lr
+         JOIN users u ON lr.user_id = u.id
+         ORDER BY lr.created_at DESC`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapLoadingRow);
+
+  const withdrawalRequests = (
+    db
+      .prepare(
+        `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+         FROM withdrawal_requests wr
+         JOIN users u ON wr.user_id = u.id
+         ORDER BY wr.created_at DESC`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapWithdrawalRow);
+
+  const transactions = (
+    db
+      .prepare(
+        `SELECT t.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+         FROM transactions t
+         JOIN users u ON t.user_id = u.id
+         ORDER BY t.created_at DESC LIMIT 250`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapTransactionRow);
+
+  const recoveryRows = db
+    .prepare(
+      `SELECT pr.*, u.full_name AS client_name, u.client_code
+       FROM password_recovery_requests pr
+       JOIN users u ON pr.user_id = u.id
+       ORDER BY pr.updated_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const recoveryRequests = recoveryRows.map((row) => ({
+    id: Number(row.id),
+    userId: Number(row.user_id),
+    clientName: String(row.client_name),
+    clientCode: String(row.client_code),
+    email: String(row.email),
+    status: String(row.status),
+    dispatchedBy: row.dispatched_by ? String(row.dispatched_by) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  }));
+
+  const activities = getDemoActivities(false);
+  const nowIso = new Date().toISOString();
+  const activeSessions = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE subject_type = 'admin' AND expires_at > ?`)
+    .get(nowIso) as { cnt: number };
+  const clientSessions = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE subject_type = 'client' AND expires_at > ?`)
+    .get(nowIso) as { cnt: number };
+  const securitySummary = {
+    activeAdminSessions: Number(activeSessions.cnt),
+    activeClientSessions: Number(clientSessions.cnt),
+    lockoutsActive: Array.from(adminLockouts.values()).filter((v) => v.lockedUntil > Date.now()).length,
+  };
+
+  const logs = getRecentAdminLogs(150);
+  const feeSettings = getPlatformFeeSettings();
+
+  const feePayments = (
+    db
+      .prepare(
+        `SELECT fp.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+         FROM withdrawal_fee_payments fp
+         JOIN users u ON fp.user_id = u.id
+         ORDER BY fp.created_at DESC`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapFeePaymentRow);
+
+  const inquiries = (
+    db
+      .prepare(
+        `SELECT ci.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+         FROM admin_contact_inquiries ci
+         JOIN users u ON ci.user_id = u.id
+         ORDER BY ci.created_at DESC LIMIT 100`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapContactInquiryRow);
+
+  return res.json({
+    overview,
+    clients,
+    loadingRequests,
+    withdrawalRequests,
+    transactions,
+    recoveryRequests,
+    activities,
+    securitySummary,
+    logs,
+    feeSettings,
+    feePayments,
+    inquiries,
   });
+});
+
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  return res.json(buildAdminOverviewPayload());
 });
 
 app.get('/api/admin/clients', requireAdmin, (req, res) => {
