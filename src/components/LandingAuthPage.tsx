@@ -12,7 +12,6 @@ import {
   Lock,
   Moon,
   RefreshCw,
-  Shield,
   Sun,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -45,7 +44,6 @@ export interface ClientAuthPayload {
 interface LandingAuthPageProps {
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
-  onOpenAdminModal: () => void;
   onClientAuthenticated: (payload: ClientAuthPayload) => void;
 }
 
@@ -54,7 +52,6 @@ type AuthTab = 'signup' | 'signin' | 'recovery';
 export function LandingAuthPage({
   theme,
   onToggleTheme,
-  onOpenAdminModal,
   onClientAuthenticated,
 }: LandingAuthPageProps) {
   const [activeTab, setActiveTab] = useState<AuthTab>('signup');
@@ -373,15 +370,6 @@ export function LandingAuthPage({
               title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             >
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenAdminModal}
-              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-2 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] hover:border-[#00D632]/50 text-xs sm:text-sm font-medium text-neutral-900 dark:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Shield className="w-4 h-4 text-[#00B92B] dark:text-[#00D632] shrink-0" />
-              <span>Admin Access</span>
             </button>
           </div>
         </div>

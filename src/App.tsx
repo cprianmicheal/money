@@ -14,9 +14,31 @@ interface AdminSession {
   admin: { id: number | null; email: string; role: string };
 }
 
+function isAdminUrlEntry(): boolean {
+  const hash = window.location.hash.trim().toLowerCase();
+  const pathname = window.location.pathname.trim().toLowerCase();
+  return (
+    hash === '#admin' ||
+    hash === '#/admin' ||
+    hash.startsWith('#admin?') ||
+    hash.startsWith('#/admin/') ||
+    pathname === '/admin' ||
+    pathname.startsWith('/admin/')
+  );
+}
+
+function clearAdminUrlEntry(): void {
+  const hash = window.location.hash.trim().toLowerCase();
+  const pathname = window.location.pathname.trim().toLowerCase();
+  if (hash.includes('admin') || pathname === '/admin' || pathname.startsWith('/admin/')) {
+    const cleanPath = pathname === '/admin' || pathname.startsWith('/admin/') ? '/' : window.location.pathname || '/';
+    window.history.replaceState(null, '', cleanPath + window.location.search);
+  }
+}
+
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>('dark');
-  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminModalOpen, setAdminModalOpen] = useState(() => isAdminUrlEntry());
   const [showSplash, setShowSplash] = useState(true);
 
   // Auth tokens kept strictly in React memory (never localStorage/sessionStorage)
@@ -24,10 +46,18 @@ export default function App() {
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
 
   useEffect(() => {
-    const pathname = window.location.pathname.toLowerCase();
-    if (pathname === '/admin' || pathname.startsWith('/admin/')) {
-      setAdminModalOpen(true);
-    }
+    const syncAdminFromUrl = () => {
+      if (isAdminUrlEntry()) {
+        setAdminModalOpen(true);
+      }
+    };
+    syncAdminFromUrl();
+    window.addEventListener('hashchange', syncAdminFromUrl);
+    window.addEventListener('popstate', syncAdminFromUrl);
+    return () => {
+      window.removeEventListener('hashchange', syncAdminFromUrl);
+      window.removeEventListener('popstate', syncAdminFromUrl);
+    };
   }, []);
 
   useEffect(() => {
@@ -55,6 +85,13 @@ export default function App() {
       void apiRequest('/api/admin/logout', { method: 'POST', token: adminSession.token }).catch(() => {});
     }
     setAdminSession(null);
+    setAdminModalOpen(false);
+    clearAdminUrlEntry();
+  };
+
+  const handleCloseAdminModal = () => {
+    setAdminModalOpen(false);
+    clearAdminUrlEntry();
   };
 
   return (
@@ -71,34 +108,37 @@ export default function App() {
           onToggleTheme={toggleTheme}
           onLogout={handleAdminLogout}
         />
-      ) : clientSession ? (
-        <ClientPortal
-          token={clientSession.token}
-          initialData={{
-            user: clientSession.user,
-            balances: clientSession.balances,
-            transactions: clientSession.transactions,
-            loadingRequests: clientSession.loadingRequests,
-            withdrawalRequests: clientSession.withdrawalRequests,
-            notifications: clientSession.notifications,
-          }}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          onLogout={handleClientLogout}
-        />
       ) : (
         <>
-          <LandingAuthPage
-            theme={theme}
-            onToggleTheme={toggleTheme}
-            onOpenAdminModal={() => setAdminModalOpen(true)}
-            onClientAuthenticated={(payload) => setClientSession(payload)}
-          />
+          {clientSession ? (
+            <ClientPortal
+              token={clientSession.token}
+              initialData={{
+                user: clientSession.user,
+                balances: clientSession.balances,
+                transactions: clientSession.transactions,
+                loadingRequests: clientSession.loadingRequests,
+                withdrawalRequests: clientSession.withdrawalRequests,
+                notifications: clientSession.notifications,
+              }}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onLogout={handleClientLogout}
+            />
+          ) : (
+            <LandingAuthPage
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onClientAuthenticated={(payload) => setClientSession(payload)}
+            />
+          )}
+
           <AdminLoginModal
             open={adminModalOpen}
-            onClose={() => setAdminModalOpen(false)}
+            onClose={handleCloseAdminModal}
             onAuthenticated={(token, admin) => {
               setAdminSession({ token, admin });
+              setAdminModalOpen(false);
             }}
           />
         </>
