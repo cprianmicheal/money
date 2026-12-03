@@ -1,0 +1,2951 @@
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import dotenv from 'dotenv';
+import { z } from 'zod';
+import {
+  DATA_DIR,
+  db,
+  calculateUserBalances,
+  createNotification,
+  getAdminChartSeries,
+  getAdminNotesForUser,
+  getAdminOverviewStats,
+  getAdminStatusBreakdown,
+  getAllClientsWithBalances,
+  getClientById,
+  getDemoActivities,
+  getPlatformFeeSettings,
+  getRecentAdminLogs,
+  mapContactInquiryRow,
+  mapFeePaymentRow,
+  mapLoadingRow,
+  mapNotificationRow,
+  mapTransactionRow,
+  mapUserRow,
+  mapWithdrawalRow,
+  recordAdminAction,
+} from './server/db.ts';
+import {
+  constantTimeEqual,
+  createRateLimiter,
+  generateNumericCode,
+  generateSessionToken,
+  generateUniqueRef,
+  hashPassword,
+  hashToken,
+  verifyPassword,
+} from './server/security.ts';
+import { attachWebSocketServer, broadcastAllClients, notifyAdminSockets, notifyClientSocket } from './server/realtime.ts';
+import { checkSupabaseHealth, ensureSupabaseHydrated, syncDatabaseToSupabase } from './server/supabase.ts';
+import { evaluatePasswordStrength } from './src/shared/passwordPolicy.ts';
+import type { ClientUser, PayoutAccountType, RequestStatus } from './src/shared/types.ts';
+
+import crypto from 'node:crypto';
+dotenv.config();
+
+export async function ensureBackendReady(): Promise<void> {
+  await ensureSupabaseHydrated(db);
+}
+
+export async function syncBackendToSupabase(): Promise<void> {
+  await syncDatabaseToSupabase(db);
+}
+
+function resolveListenPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if ((arg === '--port' || arg === '-p') && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort < 65536) return envPort;
+  return 3000;
+}
+
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PORT = resolveListenPort();
+const AVATARS_DIR = path.resolve(DATA_DIR, 'avatars');
+fs.mkdirSync(AVATARS_DIR, { recursive: true });
+const app = express();
+export { app };
+
+app.set('trust proxy', 1);
+app.use((req, res, next) => {
+  const configuredAppUrl = process.env.APP_URL?.trim();
+  const origin = req.headers.origin;
+  if (origin && configuredAppUrl) {
+    try {
+      const allowedOrigin = new URL(configuredAppUrl).origin;
+      if (origin === allowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+        if (req.method === 'OPTIONS') {
+          return res.status(204).end();
+        }
+      }
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+
+  // Collapse duplicate leading slashes and normalize Netlify/reverse-proxy prefixes
+  let normalizedUrl = req.url.replace(/^\/{2,}/, '/');
+  if (normalizedUrl.startsWith('/.netlify/functions/api')) {
+    normalizedUrl = normalizedUrl.replace(/^\/\.netlify\/functions\/api/, '/api');
+  } else {
+    const apiIndex = normalizedUrl.indexOf('/api/');
+    if (apiIndex > 0) {
+      normalizedUrl = normalizedUrl.slice(apiIndex);
+    } else if (
+      (process.env.VERCEL || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME) &&
+      !normalizedUrl.startsWith('/api')
+    ) {
+      normalizedUrl = `/api${normalizedUrl.startsWith('/') ? normalizedUrl : `/${normalizedUrl}`}`;
+    }
+  }
+  req.url = normalizedUrl;
+  if (req.url.startsWith('/api/') || req.url === '/api') {
+    res.setHeader('X-Cash-Api', '1');
+  }
+  next();
+});
+app.use(express.json({ limit: '2mb' }));
+
+const isServerlessRuntime = Boolean(
+  process.env.VERCEL || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+app.use('/api', (req, res, next) => {
+  ensureBackendReady()
+    .then(() => {
+      if (!isServerlessRuntime && ['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method.toUpperCase())) {
+        res.on('finish', () => {
+          if (res.statusCode < 400) {
+            void syncBackendToSupabase();
+          }
+        });
+      }
+      next();
+    })
+    .catch((err) => {
+      console.error('Backend readiness error:', err);
+      next();
+    });
+});
+
+interface AuthedClientRequest extends Request {
+  clientUser?: ClientUser;
+  sessionTokenHash?: string;
+}
+
+interface AuthedAdminRequest extends Request {
+  adminUser?: { id: number | null; email: string; role: string };
+  sessionTokenHash?: string;
+}
+
+const authLimiter = createRateLimiter(5 * 60 * 1000, 25, 'auth');
+const mutationLimiter = createRateLimiter(60 * 1000, 45, 'mutation');
+
+const adminLockouts = new Map<string, { fails: number; lockedUntil: number }>();
+
+function getClientIp(req: Request): string {
+  return (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  return token.length > 0 ? token : null;
+}
+
+function createSession(subjectType: 'client' | 'admin', subjectId: number, subjectEmail: string, ttlHours: number): string {
+  const rawToken = generateSessionToken();
+  const tokenHash = hashToken(rawToken);
+  const now = new Date();
+  const expires = new Date(now.getTime() + ttlHours * 60 * 60 * 1000);
+  db.prepare(
+    `INSERT INTO sessions (token_hash, subject_type, subject_id, subject_email, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(tokenHash, subjectType, subjectId, subjectEmail, expires.toISOString(), now.toISOString());
+  return rawToken;
+}
+
+function requireClient(req: AuthedClientRequest, res: Response, next: NextFunction) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const tokenHash = hashToken(token);
+  const nowIso = new Date().toISOString();
+  const session = db
+    .prepare(
+      `SELECT subject_id FROM sessions
+       WHERE token_hash = ? AND subject_type = 'client' AND expires_at > ?`
+    )
+    .get(tokenHash, nowIso) as { subject_id: number } | undefined;
+
+  if (!session) {
+    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+  }
+
+  const user = getClientById(Number(session.subject_id));
+  if (!user) {
+    return res.status(401).json({ error: 'Account not found.' });
+  }
+
+  req.clientUser = user;
+  req.sessionTokenHash = tokenHash;
+  return next();
+}
+
+function requireActiveClient(req: AuthedClientRequest, res: Response, next: NextFunction) {
+  if (!req.clientUser) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (req.clientUser.accountStatus === 'suspended') {
+    return res.status(403).json({ error: 'Your account is currently suspended. Contact an administrator.' });
+  }
+  return next();
+}
+
+function requireAdmin(req: AuthedAdminRequest, res: Response, next: NextFunction) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Admin authentication required.' });
+  }
+  const tokenHash = hashToken(token);
+  const nowIso = new Date().toISOString();
+  const session = db
+    .prepare(
+      `SELECT subject_id, subject_email FROM sessions
+       WHERE token_hash = ? AND subject_type = 'admin' AND expires_at > ?`
+    )
+    .get(tokenHash, nowIso) as { subject_id: number; subject_email: string } | undefined;
+
+  if (!session) {
+    return res.status(401).json({ error: 'Admin session expired or invalid.' });
+  }
+
+  req.adminUser = {
+    id: session.subject_id > 0 ? Number(session.subject_id) : null,
+    email: session.subject_email,
+    role: 'super_admin',
+  };
+  req.sessionTokenHash = tokenHash;
+  return next();
+}
+
+function getClientDashboardPayload(userId: number) {
+  const user = getClientById(userId);
+  const balances = calculateUserBalances(userId);
+
+  const transactions = (
+    db
+      .prepare(
+        `SELECT t.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+         FROM transactions t
+         JOIN users u ON t.user_id = u.id
+         WHERE t.user_id = ?
+         ORDER BY t.created_at DESC LIMIT 100`
+      )
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapTransactionRow);
+
+  const loadingRequests = (
+    db
+      .prepare(`SELECT * FROM loading_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`)
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapLoadingRow);
+
+  const withdrawalRequests = (
+    db
+      .prepare(`SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`)
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapWithdrawalRow);
+
+  const notifications = (
+    db
+      .prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`)
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapNotificationRow);
+
+  const feeSettings = getPlatformFeeSettings();
+
+  const feePayments = (
+    db
+      .prepare(`SELECT * FROM withdrawal_fee_payments WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`)
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapFeePaymentRow);
+
+  return {
+    user,
+    balances,
+    transactions,
+    loadingRequests,
+    withdrawalRequests,
+    notifications,
+    feeSettings,
+    feePayments,
+  };
+}
+
+function formatWholeOrCentsFee(cents: number): string {
+  const safe = Math.max(0, Math.round(cents));
+  if (safe % 100 === 0) {
+    return `$${(safe / 100).toLocaleString('en-US')}`;
+  }
+  return `$${(safe / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+// ---------- CLIENT AUTHENTICATION ----------
+
+const registerSchema = z.object({
+  fullName: z.string().trim().min(2, 'Full name must be at least 2 characters.').max(100),
+  country: z.string().trim().min(2, 'Please select a country.').max(100),
+  countryCode: z.string().trim().min(1).max(12),
+  phone: z
+    .string()
+    .trim()
+    .regex(/^[0-9\-\s()]{6,18}$/, 'Please enter a valid phone number.'),
+  email: z.string().trim().email('Please enter a valid email address.').max(160),
+  password: z.string().min(1, 'Your password is weak. It must be at least 8 characters long.').max(128),
+});
+
+app.post('/api/auth/register', authLimiter, (req, res) => {
+  const parsed = registerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
+  }
+
+  const { fullName, country, countryCode, phone, email, password } = parsed.data;
+  const pwEval = evaluatePasswordStrength(password, { email, fullName, phone });
+  if (!pwEval.isValid) {
+    return res.status(400).json({ error: pwEval.errorMessage || 'Your password is weak.' });
+  }
+
+  const normalizedEmail = email.toLowerCase();
+  const normalizedDigits = phone.replace(/\D/g, '');
+  if (normalizedDigits.length < 6 || normalizedDigits.length > 15) {
+    return res.status(400).json({ error: 'Phone number must contain between 6 and 15 digits.' });
+  }
+  const fullPhone = `${countryCode} ${phone.replace(/\s+/g, ' ').trim()}`;
+
+  const existingEmail = db
+    .prepare(`SELECT id FROM users WHERE LOWER(email) = ?`)
+    .get(normalizedEmail);
+  if (existingEmail) {
+    return res.status(409).json({ error: 'An account with this email address already exists.' });
+  }
+
+  const existingPhone = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(fullPhone);
+  if (existingPhone) {
+    return res.status(409).json({ error: 'An account with this phone number already exists.' });
+  }
+
+  const passwordHash = hashPassword(password);
+  const now = new Date().toISOString();
+  const clientCode = `CL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const inserted = db
+      .prepare(
+        `INSERT INTO users (client_code, full_name, email, phone, country, country_code, password_hash, account_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
+         RETURNING id, client_code, full_name, email, phone, country, country_code, cash_tag, avatar_url, account_status, notify_email, notify_in_app, notify_security, dollar_account, bitcoin_account, transfer_account, preferred_payout_account, payout_choice_requested, payout_choice_prompt, payout_choice_updated_at, created_at`
+      )
+      .get(clientCode, fullName, normalizedEmail, fullPhone, country, countryCode, passwordHash, now) as Record<
+      string,
+      unknown
+    >;
+
+    const user = mapUserRow(inserted);
+    createNotification(
+      user.id,
+      'Welcome to CASH',
+      `Your Cash loading account (${user.clientCode}) is active. Funds loaded by an administrator and transaction records appear here anytime.`,
+      'account'
+    );
+    db.exec('COMMIT');
+
+    const token = createSession('client', user.id, user.email, 24);
+    notifyAdminSockets('admin:sync', { type: 'client:registered', userId: user.id });
+
+    return res.status(201).json({
+      token,
+      ...getClientDashboardPayload(user.id),
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Registration error:', err);
+    return res.status(500).json({ error: 'Unable to complete registration right now.' });
+  }
+});
+
+const loginSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.'),
+  password: z.string().min(1, 'Please enter your password.'),
+});
+
+app.post('/api/auth/login', authLimiter, (req, res) => {
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid sign-in details.' });
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase();
+  const row = db
+    .prepare(`SELECT * FROM users WHERE LOWER(email) = ?`)
+    .get(normalizedEmail) as Record<string, unknown> | undefined;
+
+  if (!row) {
+    return res.status(401).json({ error: 'Account not found. Please check your email address or create a new account.' });
+  }
+
+  const valid = verifyPassword(parsed.data.password, String(row.password_hash));
+  if (!valid) {
+    return res.status(401).json({ error: 'Incorrect password. Please verify your password or use password recovery.' });
+  }
+
+  if (String(row.account_status) === 'suspended') {
+    return res.status(403).json({ error: 'This account has been suspended. Please contact an administrator for assistance.' });
+  }
+
+  const user = mapUserRow(row);
+  const token = createSession('client', user.id, user.email, 24);
+  return res.json({
+    token,
+    ...getClientDashboardPayload(user.id),
+  });
+});
+
+app.post('/api/auth/logout', (req: AuthedClientRequest, res) => {
+  const token = extractBearerToken(req);
+  if (token) {
+    db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(hashToken(token));
+  }
+  return res.json({ ok: true });
+});
+
+const pendingAdminRecoveryCodes = new Map<string, { code: string; expiresAt: number }>();
+
+const recoveryRequestSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.'),
+  mode: z.enum(['auto', 'admin']).optional().default('auto'),
+});
+
+app.post('/api/auth/recovery/request', authLimiter, async (req, res) => {
+  const parsed = recoveryRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Valid email is required.' });
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase();
+  const mode = parsed.data.mode;
+  const userRow = db
+    .prepare(`SELECT id, full_name, email FROM users WHERE LOWER(email) = ?`)
+    .get(normalizedEmail) as { id: number; full_name: string; email: string } | undefined;
+
+  if (!userRow) {
+    if (mode === 'auto') {
+      return res.status(404).json({ error: 'No registered account found with that email address.' });
+    }
+    return res.json({
+      message:
+        'If an account is registered with that email address, your recovery request has been sent to the administrator.',
+      code: null,
+      awaitingAdmin: true,
+    });
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  if (mode === 'auto') {
+    const code = generateNumericCode(6);
+    const codeHash = hashToken(code);
+    const expires = new Date(now.getTime() + 30 * 60 * 1000);
+
+    db.exec('BEGIN IMMEDIATE');
+    db.prepare(`UPDATE password_reset_tokens SET used = 1 WHERE user_id = ? AND used = 0`).run(userRow.id);
+    db.prepare(
+      `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, used, created_at)
+       VALUES (?, ?, ?, 0, ?)`
+    ).run(userRow.id, codeHash, expires.toISOString(), nowIso);
+
+    const existingReq = db
+      .prepare(
+        `SELECT id FROM password_recovery_requests
+         WHERE user_id = ? AND status IN ('pending', 'code_sent')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(userRow.id) as { id: number } | undefined;
+
+    if (existingReq) {
+      db.prepare(
+        `UPDATE password_recovery_requests SET status = 'code_sent', dispatched_by = 'Automated Recovery', updated_at = ? WHERE id = ?`
+      ).run(nowIso, existingReq.id);
+    } else {
+      db.prepare(
+        `INSERT INTO password_recovery_requests (user_id, email, status, dispatched_by, created_at, updated_at)
+         VALUES (?, ?, 'code_sent', 'Automated Recovery', ?, ?)`
+      ).run(userRow.id, userRow.email, nowIso, nowIso);
+    }
+    db.exec('COMMIT');
+
+    pendingAdminRecoveryCodes.set(normalizedEmail, { code, expiresAt: expires.getTime() });
+    notifyAdminSockets('admin:sync', { type: 'recovery:code_sent', userId: userRow.id });
+    const emailDelivered = await trySendRecoveryEmail(userRow.email, userRow.full_name, code);
+
+    return res.json({
+      message: 'Your 6-digit recovery verification code is ready below. Copy and paste it to reset your password.',
+      code,
+      email: userRow.email,
+      expiresAt: expires.toISOString(),
+      emailDelivered,
+      awaitingAdmin: false,
+    });
+  }
+
+  // Admin dispatch mode
+  const existingPending = db
+    .prepare(
+      `SELECT id FROM password_recovery_requests
+       WHERE user_id = ? AND status IN ('pending', 'code_sent')
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(userRow.id) as { id: number } | undefined;
+
+  if (existingPending) {
+    db.prepare(
+      `UPDATE password_recovery_requests SET status = 'pending', updated_at = ? WHERE id = ?`
+    ).run(nowIso, existingPending.id);
+  } else {
+    db.prepare(
+      `INSERT INTO password_recovery_requests (user_id, email, status, created_at, updated_at)
+       VALUES (?, ?, 'pending', ?, ?)`
+    ).run(userRow.id, userRow.email, nowIso, nowIso);
+  }
+
+  notifyAdminSockets('admin:sync', { type: 'recovery:requested', userId: userRow.id });
+
+  return res.json({
+    message:
+      'Recovery request sent to the administrator. Once the administrator sends the code, it will appear below automatically for you to copy and paste.',
+    code: null,
+    awaitingAdmin: true,
+  });
+});
+
+app.post('/api/auth/recovery/check', (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!email) {
+    return res.json({ code: null });
+  }
+  const entry = pendingAdminRecoveryCodes.get(email);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    if (entry) pendingAdminRecoveryCodes.delete(email);
+    return res.json({ code: null });
+  }
+  return res.json({
+    code: entry.code,
+    expiresAt: new Date(entry.expiresAt).toISOString(),
+  });
+});
+
+const recoveryResetSchema = z.object({
+  email: z.string().trim().email('Valid email address is required.'),
+  code: z.string().trim().regex(/^\d{6}$/, 'Verification code must be 6 digits.'),
+  newPassword: z.string().min(1, 'Your password is weak. It must be at least 8 characters long.').max(128),
+});
+
+app.post('/api/auth/recovery/reset', authLimiter, (req, res) => {
+  const parsed = recoveryResetSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reset details.' });
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase();
+  const pwEval = evaluatePasswordStrength(parsed.data.newPassword, { email: normalizedEmail });
+  if (!pwEval.isValid) {
+    return res.status(400).json({ error: pwEval.errorMessage || 'Your password is weak.' });
+  }
+
+  const codeHash = hashToken(parsed.data.code);
+  const nowIso = new Date().toISOString();
+
+  const userRow = db
+    .prepare(`SELECT id FROM users WHERE LOWER(email) = ?`)
+    .get(normalizedEmail) as { id: number } | undefined;
+
+  if (!userRow) {
+    return res.status(400).json({ error: 'Invalid or expired verification code.' });
+  }
+
+  const tokenRow = db
+    .prepare(
+      `SELECT id FROM password_reset_tokens
+       WHERE user_id = ? AND token_hash = ? AND used = 0 AND expires_at > ?
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(userRow.id, codeHash, nowIso) as { id: number } | undefined;
+
+  if (!tokenRow) {
+    return res.status(400).json({ error: 'Invalid or expired verification code.' });
+  }
+
+  const newHash = hashPassword(parsed.data.newPassword);
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(newHash, userRow.id);
+  db.prepare(`UPDATE password_reset_tokens SET used = 1 WHERE id = ?`).run(tokenRow.id);
+  db.prepare(
+    `UPDATE password_recovery_requests SET status = 'completed', updated_at = ?
+     WHERE user_id = ? AND status != 'completed'`
+  ).run(nowIso, userRow.id);
+  db.prepare(`DELETE FROM sessions WHERE subject_type = 'client' AND subject_id = ?`).run(userRow.id);
+  createNotification(
+    userRow.id,
+    'Password Reset Completed',
+    'Your account password was securely updated via password recovery.',
+    'security'
+  );
+  db.exec('COMMIT');
+
+  pendingAdminRecoveryCodes.delete(normalizedEmail);
+  notifyAdminSockets('admin:sync', { type: 'recovery:completed', userId: userRow.id });
+  return res.json({ message: 'Your password has been updated. You can now sign in with your new password.' });
+});
+
+// ---------- CLIENT DASHBOARD & ACTIONS ----------
+
+app.get('/api/client/dashboard', requireClient, (req: AuthedClientRequest, res) => {
+  const userId = req.clientUser!.id;
+  return res.json(getClientDashboardPayload(userId));
+});
+
+app.post('/api/client/loading-requests', requireClient, requireActiveClient, (_req: AuthedClientRequest, res) => {
+  return res.status(403).json({
+    error: 'Only an administrator can load funds into client accounts.',
+  });
+});
+
+const withdrawalRequestSchema = z.object({
+  amount: z.number().finite().min(1, 'Minimum withdrawal amount is $1.00.').max(100000),
+  payoutMethod: z.enum([
+    'Cash App',
+    'Bank Transfer',
+    'Wire Transfer',
+    'Bitcoin',
+  ]),
+  payoutDetails: z.string().trim().min(3, 'Please provide your payout destination details.').max(180),
+});
+
+app.post('/api/client/withdrawals', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
+  const parsed = withdrawalRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid withdrawal request.' });
+  }
+
+  const user = req.clientUser!;
+  const amountCents = Math.round(parsed.data.amount * 100);
+  if (amountCents < 100) {
+    return res.status(400).json({ error: 'Minimum withdrawal amount is $1.00.' });
+  }
+
+  const cutoffIso = new Date(Date.now() - 20_000).toISOString();
+  const duplicateRecent = db
+    .prepare(
+      `SELECT id FROM withdrawal_requests
+       WHERE user_id = ? AND amount = ? AND payout_method = ? AND created_at > ?`
+    )
+    .get(user.id, amountCents, parsed.data.payoutMethod, cutoffIso);
+
+  if (duplicateRecent) {
+    return res.status(409).json({
+      error: 'A matching withdrawal request was just submitted. Please wait before submitting again.',
+    });
+  }
+
+  const reference = generateUniqueRef('WD');
+  const now = new Date().toISOString();
+  const formattedDollars = (amountCents / 100).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  });
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const balances = calculateUserBalances(user.id);
+    if (amountCents > balances.availableBalance) {
+      db.exec('ROLLBACK');
+      return res.status(400).json({
+        error: `Insufficient available balance. Available: ${(balances.availableBalance / 100).toLocaleString('en-US', {
+          style: 'currency',
+          currency: 'USD',
+        })}.`,
+      });
+    }
+
+    const wrRow = db
+      .prepare(
+        `INSERT INTO withdrawal_requests (user_id, amount, payout_method, payout_details, reference, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+         RETURNING *`
+      )
+      .get(
+        user.id,
+        amountCents,
+        parsed.data.payoutMethod,
+        parsed.data.payoutDetails,
+        reference,
+        now,
+        now
+      ) as Record<string, unknown>;
+
+    const targetAccount: PayoutAccountType | null =
+      parsed.data.payoutMethod === 'Cash App'
+        ? 'dollar'
+        : parsed.data.payoutMethod === 'Bitcoin'
+          ? 'bitcoin'
+          : parsed.data.payoutMethod === 'Bank Transfer' || parsed.data.payoutMethod === 'Wire Transfer'
+            ? 'transfer'
+            : null;
+
+    db.prepare(
+      `INSERT INTO transactions (user_id, transaction_type, channel, target_account, amount, status, reference, description, created_at, updated_at)
+       VALUES (?, 'withdrawal', 'Cash loading', ?, ?, 'pending', ?, ?, ?, ?)`
+    ).run(
+      user.id,
+      targetAccount,
+      amountCents,
+      reference,
+      `Withdrawal via ${parsed.data.payoutMethod}`,
+      now,
+      now
+    );
+
+    const feeSettings = getPlatformFeeSettings();
+    const feeLabel = formatWholeOrCentsFee(feeSettings.withdrawalFeeCents);
+
+    createNotification(
+      user.id,
+      'Withdrawal Request Submitted',
+      `A withdrawal fee of ${feeLabel} must be paid before the withdrawal can be processed. Reference: ${reference} (${formattedDollars}).`,
+      'withdrawal'
+    );
+
+    db.prepare(
+      `INSERT INTO admin_contact_inquiries (user_id, subject, message, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(
+      user.id,
+      `New Withdrawal Request (${reference})`,
+      `${user.fullName} (${user.clientCode}) requested a withdrawal of ${formattedDollars} via ${parsed.data.payoutMethod} — Destination: ${parsed.data.payoutDetails}.`,
+      now
+    );
+
+    db.exec('COMMIT');
+
+    notifyClientSocket(user.id, 'client:sync', { type: 'withdrawal:created', reference });
+    notifyAdminSockets('admin:sync', { type: 'withdrawal:created', userId: user.id, reference });
+
+    return res.status(201).json({
+      withdrawalRequest: mapWithdrawalRow(wrRow),
+      withdrawalFeeCents: feeSettings.withdrawalFeeCents,
+      dashboard: getClientDashboardPayload(user.id),
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Create withdrawal error:', err);
+    return res.status(500).json({ error: 'Failed to submit withdrawal request.' });
+  }
+});
+
+const GIFT_CARD_IMAGE_RE = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
+const feePaymentSubmitSchema = z.object({
+  paymentMethod: z.enum(['cash_app', 'bitcoin', 'gift_card']),
+  giftCardBrand: z.string().trim().max(60).optional().default(''),
+  giftCardImageUrl: z.string().trim().max(2_000_000).optional().default(''),
+  paymentDetails: z.string().trim().max(300).optional().default(''),
+  withdrawalRequestId: z.number().int().positive().nullable().optional(),
+});
+
+app.post('/api/client/withdrawal-fee-payments', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
+  const parsed = feePaymentSubmitSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid withdrawal fee payment details.' });
+  }
+
+  const rawImage = parsed.data.giftCardImageUrl.trim();
+  if (rawImage && !GIFT_CARD_IMAGE_RE.test(rawImage)) {
+    return res.status(400).json({ error: 'Invalid gift card image format. Use JPEG, PNG, or WebP.' });
+  }
+
+  const trimmedDetails = parsed.data.paymentDetails.trim();
+  if (parsed.data.paymentMethod === 'gift_card') {
+    if (!rawImage && trimmedDetails.length < 4) {
+      return res.status(400).json({ error: 'Please snap a photo of your gift card or enter the card code / PIN.' });
+    }
+  } else if (trimmedDetails.length < 3) {
+    return res.status(400).json({
+      error:
+        parsed.data.paymentMethod === 'cash_app'
+          ? 'Please enter your Cash App $Cashtag or payment reference.'
+          : 'Please enter your Bitcoin transaction reference (TXID).',
+    });
+  }
+
+  const user = req.clientUser!;
+  const feeSettings = getPlatformFeeSettings();
+  const feeLabel = formatWholeOrCentsFee(feeSettings.withdrawalFeeCents);
+  const now = new Date().toISOString();
+  const methodLabel =
+    parsed.data.paymentMethod === 'cash_app'
+      ? 'Cash App'
+      : parsed.data.paymentMethod === 'bitcoin'
+        ? 'Bitcoin'
+        : 'Gift Card';
+  const brand = parsed.data.paymentMethod === 'gift_card' ? parsed.data.giftCardBrand.trim() || 'Gift Card' : null;
+  const storedDetails = trimmedDetails || '[Gift Card Photo Snapped]';
+  const storedImage = parsed.data.paymentMethod === 'gift_card' && rawImage ? rawImage : null;
+
+  const row = db
+    .prepare(
+      `INSERT INTO withdrawal_fee_payments (
+        user_id, withdrawal_request_id, amount_cents, payment_method, gift_card_brand, gift_card_image_url, payment_details, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      RETURNING *`
+    )
+    .get(
+      user.id,
+      parsed.data.withdrawalRequestId ?? null,
+      feeSettings.withdrawalFeeCents,
+      parsed.data.paymentMethod,
+      brand,
+      storedImage,
+      storedDetails,
+      now,
+      now
+    ) as Record<string, unknown>;
+
+  createNotification(
+    user.id,
+    'Withdrawal Fee Payment Submitted',
+    `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been submitted for verification.`,
+    'withdrawal'
+  );
+
+  notifyClientSocket(user.id, 'client:sync', { type: 'fee_payment:created' });
+  notifyAdminSockets('admin:sync', { type: 'fee_payment:created', userId: user.id });
+
+  return res.status(201).json({
+    feePayment: mapFeePaymentRow(row),
+    dashboard: getClientDashboardPayload(user.id),
+  });
+});
+
+const contactAdminSchema = z.object({
+  subject: z.string().trim().min(2).max(120).optional().default('Withdrawal Fee Request'),
+  message: z.string().trim().min(4, 'Please enter request details.').max(600),
+});
+
+app.post('/api/client/contact-admin', requireClient, mutationLimiter, (req: AuthedClientRequest, res) => {
+  const parsed = contactAdminSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid request details.' });
+  }
+
+  const user = req.clientUser!;
+  const now = new Date().toISOString();
+  const row = db
+    .prepare(
+      `INSERT INTO admin_contact_inquiries (user_id, subject, message, created_at)
+       VALUES (?, ?, ?, ?)
+       RETURNING *`
+    )
+    .get(user.id, parsed.data.subject, parsed.data.message, now) as Record<string, unknown>;
+
+  createNotification(
+    user.id,
+    'Withdrawal Fee Request Sent',
+    `Your request ("${parsed.data.subject}") has been sent and is now being processed.`,
+    'account'
+  );
+
+  notifyAdminSockets('admin:sync', { type: 'contact_inquiry:created', userId: user.id });
+
+  return res.status(201).json({
+    inquiry: mapContactInquiryRow(row),
+    feeSettings: getPlatformFeeSettings(),
+    dashboard: getClientDashboardPayload(user.id),
+  });
+});
+
+app.post('/api/client/notifications/read', requireClient, (req: AuthedClientRequest, res) => {
+  const userId = req.clientUser!.id;
+  const notificationId = typeof req.body?.notificationId === 'number' ? req.body.notificationId : null;
+
+  if (notificationId !== null) {
+    db.prepare(`UPDATE notifications SET read_status = 1 WHERE id = ? AND user_id = ?`).run(notificationId, userId);
+  } else {
+    db.prepare(`UPDATE notifications SET read_status = 1 WHERE user_id = ?`).run(userId);
+  }
+
+  return res.json(getClientDashboardPayload(userId));
+});
+
+const updateSettingsSchema = z.object({
+  fullName: z.string().trim().min(2).max(100),
+  email: z.string().trim().email().max(160),
+  phone: z.string().trim().min(6).max(30),
+  country: z.string().trim().min(2).max(100),
+  countryCode: z.string().trim().min(1).max(12),
+  notifyEmail: z.boolean(),
+  notifyInApp: z.boolean(),
+  notifySecurity: z.boolean(),
+  currentPassword: z.string().optional(),
+});
+
+app.patch('/api/client/settings', requireClient, requireActiveClient, (req: AuthedClientRequest, res) => {
+  const parsed = updateSettingsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid settings data.' });
+  }
+
+  const currentUser = req.clientUser!;
+  const data = parsed.data;
+  const normalizedEmail = data.email.toLowerCase();
+
+  const sensitiveChanged =
+    normalizedEmail !== currentUser.email.toLowerCase() ||
+    data.phone !== currentUser.phone ||
+    data.fullName !== currentUser.fullName ||
+    data.country !== currentUser.country;
+
+  if (sensitiveChanged) {
+    if (!data.currentPassword) {
+      return res.status(400).json({
+        error: 'Current password verification is required when changing profile or contact details.',
+      });
+    }
+    const row = db
+      .prepare(`SELECT password_hash FROM users WHERE id = ?`)
+      .get(currentUser.id) as { password_hash: string } | undefined;
+    if (!row || !verifyPassword(data.currentPassword, row.password_hash)) {
+      return res.status(401).json({ error: 'Current password verification failed.' });
+    }
+  }
+
+  if (normalizedEmail !== currentUser.email.toLowerCase()) {
+    const duplicate = db
+      .prepare(`SELECT id FROM users WHERE LOWER(email) = ? AND id != ?`)
+      .get(normalizedEmail, currentUser.id);
+    if (duplicate) {
+      return res.status(409).json({ error: 'That email address is already registered to another account.' });
+    }
+  }
+
+  db.prepare(
+    `UPDATE users
+     SET full_name = ?, email = ?, phone = ?, country = ?, country_code = ?,
+         notify_email = ?, notify_in_app = ?, notify_security = ?
+     WHERE id = ?`
+  ).run(
+    data.fullName,
+    normalizedEmail,
+    data.phone,
+    data.country,
+    data.countryCode,
+    data.notifyEmail ? 1 : 0,
+    data.notifyInApp ? 1 : 0,
+    data.notifySecurity ? 1 : 0,
+    currentUser.id
+  );
+
+  if (sensitiveChanged) {
+    createNotification(
+      currentUser.id,
+      'Account Details Updated',
+      'Your verified profile or contact information was updated in Account Settings.',
+      'security'
+    );
+  }
+
+  notifyAdminSockets('admin:sync', { type: 'client:updated', userId: currentUser.id });
+  return res.json(getClientDashboardPayload(currentUser.id));
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required.'),
+  newPassword: z.string().min(1, 'Your password is weak. It must be at least 8 characters long.').max(128),
+});
+
+app.post('/api/client/settings/password', requireClient, requireActiveClient, (req: AuthedClientRequest, res) => {
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password payload.' });
+  }
+
+  const userId = req.clientUser!.id;
+  const clientInfo = getClientById(userId);
+  const pwEval = evaluatePasswordStrength(parsed.data.newPassword, {
+    email: clientInfo?.email,
+    fullName: clientInfo?.fullName,
+    phone: clientInfo?.phone,
+  });
+  if (!pwEval.isValid) {
+    return res.status(400).json({ error: pwEval.errorMessage || 'Your password is weak.' });
+  }
+
+  const row = db
+    .prepare(`SELECT password_hash FROM users WHERE id = ?`)
+    .get(userId) as { password_hash: string } | undefined;
+
+  if (!row || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  const newHash = hashPassword(parsed.data.newPassword);
+  db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(newHash, userId);
+  createNotification(
+    userId,
+    'Password Changed',
+    'Your account password was changed successfully.',
+    'security'
+  );
+
+  return res.json({
+    message: 'Password updated successfully.',
+    dashboard: getClientDashboardPayload(userId),
+  });
+});
+
+const payoutAccountsSchema = z.object({
+  dollarAccount: z.string().trim().max(160).optional(),
+  bitcoinAccount: z.string().trim().max(160).optional(),
+  transferAccount: z.string().trim().max(160).optional(),
+  preferredPayoutAccount: z.enum(['dollar', 'bitcoin', 'transfer']).nullable().optional(),
+});
+
+app.post('/api/client/payout-accounts', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
+  const parsed = payoutAccountsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid receiving account details.' });
+  }
+
+  const user = req.clientUser!;
+  const nextDollar = parsed.data.dollarAccount !== undefined ? parsed.data.dollarAccount : user.dollarAccount;
+  const nextBitcoin = parsed.data.bitcoinAccount !== undefined ? parsed.data.bitcoinAccount : user.bitcoinAccount;
+  const nextTransfer = parsed.data.transferAccount !== undefined ? parsed.data.transferAccount : user.transferAccount;
+  const nextPref =
+    parsed.data.preferredPayoutAccount !== undefined
+      ? parsed.data.preferredPayoutAccount
+      : user.preferredPayoutAccount;
+
+  const nowIso = new Date().toISOString();
+  const resolvedRequest = nextPref ? 0 : user.payoutChoiceRequested ? 1 : 0;
+
+  db.prepare(
+    `UPDATE users
+     SET dollar_account = ?,
+         bitcoin_account = ?,
+         transfer_account = ?,
+         preferred_payout_account = ?,
+         payout_choice_requested = ?,
+         payout_choice_updated_at = ?
+     WHERE id = ?`
+  ).run(nextDollar, nextBitcoin, nextTransfer, nextPref, resolvedRequest, nowIso, user.id);
+
+  if (nextPref && user.payoutChoiceRequested) {
+    const labelMap: Record<'dollar' | 'bitcoin' | 'transfer', string> = {
+      dollar: 'Dollar Account',
+      bitcoin: 'Bitcoin Account',
+      transfer: 'Cash App',
+    };
+    createNotification(
+      user.id,
+      'Receiving Account Selected',
+      `You selected ${labelMap[nextPref]} to receive your payment. Our admin team has received your selection.`,
+      'account'
+    );
+  }
+
+  notifyClientSocket(user.id, 'client:sync', { type: 'payout_accounts:updated' });
+  notifyAdminSockets('admin:sync', { type: 'client:payout_selected', userId: user.id });
+
+  return res.json(getClientDashboardPayload(user.id));
+});
+
+const avatarUploadSchema = z.object({
+  imageDataUrl: z.string().min(30).max(1_800_000),
+});
+
+function verifyImageMagicBytes(buffer: Buffer, mimeSubtype: string): boolean {
+  if (mimeSubtype === 'jpeg') {
+    return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimeSubtype === 'png') {
+    return (
+      buffer.length >= 8 &&
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47
+    );
+  }
+  if (mimeSubtype === 'webp') {
+    return (
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function removeAvatarFileIfLocal(avatarUrl: string | null) {
+  if (!avatarUrl || !avatarUrl.startsWith('/api/avatars/')) return;
+  const filename = avatarUrl.slice('/api/avatars/'.length);
+  if (!/^avatar-\d+-[a-f0-9]+\.(jpg|png|webp)$/.test(filename)) return;
+  const target = path.resolve(AVATARS_DIR, filename);
+  if (target.startsWith(AVATARS_DIR + path.sep) && fs.existsSync(target)) {
+    try {
+      fs.unlinkSync(target);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function saveValidatedAvatarDataUrl(imageDataUrl: string, prefix: string): string | null {
+  const match = imageDataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) return null;
+
+  const subtype = match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length > 1_200_000 || !verifyImageMagicBytes(buffer, subtype)) {
+    return null;
+  }
+
+  const ext = subtype === 'jpeg' ? 'jpg' : subtype;
+  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '');
+  const filename = `avatar-${safePrefix}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
+  const targetPath = path.resolve(AVATARS_DIR, filename);
+
+  if (!targetPath.startsWith(AVATARS_DIR + path.sep)) {
+    return null;
+  }
+
+  fs.writeFileSync(targetPath, buffer);
+  return `/api/avatars/${filename}`;
+}
+
+app.post('/api/client/avatar', requireClient, requireActiveClient, (req: AuthedClientRequest, res) => {
+  const parsed = avatarUploadSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid profile image payload.' });
+  }
+
+  const userId = req.clientUser!.id;
+  const avatarUrl = saveValidatedAvatarDataUrl(parsed.data.imageDataUrl, String(userId));
+  if (!avatarUrl) {
+    return res.status(400).json({ error: 'Image must be a valid PNG, JPEG, or WebP under 1.2MB.' });
+  }
+
+  removeAvatarFileIfLocal(req.clientUser!.avatarUrl);
+  db.prepare(`UPDATE users SET avatar_url = ? WHERE id = ?`).run(avatarUrl, userId);
+  notifyAdminSockets('admin:sync', { type: 'client:updated', userId });
+
+  return res.json(getClientDashboardPayload(userId));
+});
+
+app.delete('/api/client/avatar', requireClient, requireActiveClient, (req: AuthedClientRequest, res) => {
+  const userId = req.clientUser!.id;
+  removeAvatarFileIfLocal(req.clientUser!.avatarUrl);
+  db.prepare(`UPDATE users SET avatar_url = NULL WHERE id = ?`).run(userId);
+  notifyAdminSockets('admin:sync', { type: 'client:updated', userId });
+  return res.json(getClientDashboardPayload(userId));
+});
+
+app.get('/api/public/demo-activities', (_req, res) => {
+  res.json({ activities: getDemoActivities(true) });
+});
+
+app.get('/api/avatars/:filename', (req, res) => {
+  const filename = req.params.filename;
+  if (!/^avatar-[a-zA-Z0-9_-]+-[a-f0-9]+\.(jpg|png|webp)$/.test(filename)) {
+    return res.status(404).end();
+  }
+  const resolved = path.resolve(AVATARS_DIR, filename);
+  if (!resolved.startsWith(AVATARS_DIR + path.sep) || !fs.existsSync(resolved)) {
+    return res.status(404).end();
+  }
+  const ext = path.extname(filename).slice(1);
+  const contentType = ext === 'jpg' ? 'image/jpeg' : ext === 'png' ? 'image/png' : 'image/webp';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  return res.sendFile(resolved);
+});
+
+// ---------- ADMIN AUTHENTICATION & SETUP (PASSWORD-ONLY) ----------
+
+function getEnvAdminCredentials() {
+  const envPass = process.env.ADMIN_PASSWORD?.trim() || '';
+  const envEmail = process.env.ADMIN_EMAIL?.trim() || 'Admin';
+  return { envPass, envEmail };
+}
+
+app.get('/api/admin/status', (_req, res) => {
+  const { envPass } = getEnvAdminCredentials();
+  const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
+  const configured = envPass.length > 0 || Number(countRow.cnt) > 0;
+  res.json({
+    configured,
+    envManaged: envPass.length > 0,
+  });
+});
+
+const adminSetupSchema = z.object({
+  password: z.string().min(4, 'Admin passcode must be at least 4 characters.').max(128),
+});
+
+app.post('/api/admin/setup', authLimiter, (req, res) => {
+  const { envPass } = getEnvAdminCredentials();
+  if (envPass.length > 0) {
+    return res.status(403).json({ error: 'Administrator credentials are managed by environment secrets.' });
+  }
+
+  const parsed = adminSetupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid setup input.' });
+  }
+
+  const passwordHash = hashPassword(parsed.data.password);
+  const now = new Date().toISOString();
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_users`).get() as { cnt: number };
+    if (Number(countRow.cnt) > 0) {
+      db.exec('ROLLBACK');
+      return res.status(409).json({ error: 'Administrator passcode has already been initialized.' });
+    }
+
+    const adminRow = db
+      .prepare(
+        `INSERT INTO admin_users (email, password_hash, role, created_at)
+         VALUES ('Administrator', ?, 'super_admin', ?)
+         RETURNING id, email, role, created_at`
+      )
+      .get(passwordHash, now) as { id: number; email: string; role: string; created_at: string };
+
+    recordAdminAction(adminRow.id, 'Administrator', 'ADMIN_INITIAL_SETUP', null, 'Initial administrator passcode claimed');
+    db.exec('COMMIT');
+
+    const token = createSession('admin', adminRow.id, 'Administrator', 12);
+    return res.status(201).json({
+      token,
+      admin: { id: adminRow.id, email: 'Administrator', role: adminRow.role },
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Admin setup error:', err);
+    return res.status(500).json({ error: 'Failed to configure administrator passcode.' });
+  }
+});
+
+const adminLoginSchema = z.object({
+  password: z.string().min(1, 'Admin password is required.'),
+});
+
+app.post('/api/admin/login', authLimiter, (req, res) => {
+  const ip = getClientIp(req);
+  const lockEntry = adminLockouts.get(ip);
+  if (lockEntry && lockEntry.lockedUntil > Date.now()) {
+    const secs = Math.ceil((lockEntry.lockedUntil - Date.now()) / 1000);
+    return res.status(429).json({
+      error: `Too many failed administrator sign-in attempts. Locked for ${secs}s.`,
+    });
+  }
+
+  const parsed = adminLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Password is required.' });
+  }
+
+  const recordFailedAdminAttempt = () => {
+    const current = adminLockouts.get(ip) || { fails: 0, lockedUntil: 0 };
+    current.fails += 1;
+    if (current.fails >= 5) {
+      current.lockedUntil = Date.now() + 5 * 60 * 1000;
+      current.fails = 0;
+      recordAdminAction(null, 'Security', 'ADMIN_LOCKOUT_TRIGGERED', null, `Temporary 5-minute lockout on IP ${ip}`);
+    }
+    adminLockouts.set(ip, current);
+  };
+
+  const password = parsed.data.password;
+  const { envPass, envEmail } = getEnvAdminCredentials();
+
+  // Environment-configured admin credential takes precedence
+  if (envPass.length > 0) {
+    if (!constantTimeEqual(password, envPass)) {
+      recordFailedAdminAttempt();
+      return res.status(401).json({ error: 'Incorrect administrator password.' });
+    }
+
+    adminLockouts.delete(ip);
+    const token = createSession('admin', 0, envEmail, 12);
+    recordAdminAction(null, envEmail, 'ADMIN_LOGIN', null, 'Administrator signed in');
+    return res.json({
+      token,
+      admin: { id: null, email: envEmail, role: 'super_admin' },
+    });
+  }
+
+  const adminRow = db
+    .prepare(`SELECT * FROM admin_users ORDER BY id ASC LIMIT 1`)
+    .get() as
+    | { id: number; email: string; password_hash: string; role: string }
+    | undefined;
+
+  if (!adminRow || !verifyPassword(password, adminRow.password_hash)) {
+    recordFailedAdminAttempt();
+    return res.status(401).json({ error: 'Incorrect administrator password.' });
+  }
+
+  adminLockouts.delete(ip);
+  const token = createSession('admin', adminRow.id, adminRow.email, 12);
+  recordAdminAction(adminRow.id, adminRow.email, 'ADMIN_LOGIN', null, 'Administrator signed in');
+  return res.json({
+    token,
+    admin: { id: adminRow.id, email: adminRow.email, role: adminRow.role },
+  });
+});
+
+app.post('/api/admin/logout', requireAdmin, (req: AuthedAdminRequest, res) => {
+  if (req.sessionTokenHash) {
+    db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(req.sessionTokenHash);
+  }
+  return res.json({ ok: true });
+});
+
+// ---------- ADMIN DASHBOARD & OPERATIONS ----------
+
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  const stats = getAdminOverviewStats();
+  const recentClients = getAllClientsWithBalances().slice(0, 6);
+
+  const recentLoading = (
+    db
+      .prepare(
+        `SELECT lr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+         FROM loading_requests lr
+         JOIN users u ON lr.user_id = u.id
+         ORDER BY lr.created_at DESC LIMIT 8`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapLoadingRow);
+
+  const recentWithdrawals = (
+    db
+      .prepare(
+        `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+         FROM withdrawal_requests wr
+         JOIN users u ON wr.user_id = u.id
+         ORDER BY wr.created_at DESC LIMIT 8`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapWithdrawalRow);
+
+  const recentTransactions = (
+    db
+      .prepare(
+        `SELECT t.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+         FROM transactions t
+         JOIN users u ON t.user_id = u.id
+         ORDER BY t.created_at DESC LIMIT 10`
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map(mapTransactionRow);
+
+  const recentLogs = getRecentAdminLogs(12);
+  const dailyChart = getAdminChartSeries(7);
+  const statusBreakdown = getAdminStatusBreakdown();
+
+  return res.json({
+    stats,
+    recentClients,
+    recentLoading,
+    recentWithdrawals,
+    recentTransactions,
+    recentLogs,
+    dailyChart,
+    statusBreakdown,
+  });
+});
+
+app.get('/api/admin/clients', requireAdmin, (req, res) => {
+  const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+  const clients = getAllClientsWithBalances(search);
+  return res.json({ clients });
+});
+
+app.get('/api/admin/clients/:id', requireAdmin, (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid client ID.' });
+  }
+
+  const client = getClientById(userId);
+  if (!client) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const balances = calculateUserBalances(userId);
+  const transactions = (
+    db
+      .prepare(
+        `SELECT t.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+         FROM transactions t
+         JOIN users u ON t.user_id = u.id
+         WHERE t.user_id = ?
+         ORDER BY t.created_at DESC`
+      )
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapTransactionRow);
+  const loadingRequests = (
+    db
+      .prepare(`SELECT * FROM loading_requests WHERE user_id = ? ORDER BY created_at DESC`)
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapLoadingRow);
+  const withdrawalRequests = (
+    db
+      .prepare(`SELECT * FROM withdrawal_requests WHERE user_id = ? ORDER BY created_at DESC`)
+      .all(userId) as Array<Record<string, unknown>>
+  ).map(mapWithdrawalRow);
+  const notes = getAdminNotesForUser(userId);
+
+  return res.json({
+    client,
+    balances,
+    transactions,
+    loadingRequests,
+    withdrawalRequests,
+    notes,
+  });
+});
+
+const editClientSchema = z.object({
+  fullName: z.string().trim().min(2).max(100),
+  email: z.string().trim().email().max(160),
+  phone: z.string().trim().min(6).max(30),
+  country: z.string().trim().min(2).max(100),
+  countryCode: z.string().trim().min(1).max(12),
+  cashTag: z.string().trim().max(48).optional(),
+});
+
+app.patch('/api/admin/clients/:id', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const parsed = editClientSchema.safeParse(req.body);
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid client update payload.' });
+  }
+
+  const existing = getClientById(userId);
+  if (!existing) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase();
+  const duplicateEmail = db
+    .prepare(`SELECT id FROM users WHERE LOWER(email) = ? AND id != ?`)
+    .get(normalizedEmail, userId);
+  if (duplicateEmail) {
+    return res.status(409).json({ error: 'Another client already uses this email address.' });
+  }
+
+  const nextCashTag = parsed.data.cashTag !== undefined ? parsed.data.cashTag : existing.cashTag;
+
+  db.prepare(
+    `UPDATE users
+     SET full_name = ?, email = ?, phone = ?, country = ?, country_code = ?, cash_tag = ?
+     WHERE id = ?`
+  ).run(parsed.data.fullName, normalizedEmail, parsed.data.phone, parsed.data.country, parsed.data.countryCode, nextCashTag, userId);
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'CLIENT_PROFILE_UPDATED',
+    userId,
+    `Updated profile details${nextCashTag ? ` & Cashtag (${nextCashTag})` : ''} for ${parsed.data.fullName} (${existing.clientCode})`
+  );
+
+  notifyClientSocket(userId, 'client:sync', { type: 'profile:updated' });
+  notifyAdminSockets('admin:sync', { type: 'client:updated', userId });
+  return res.json({ client: getClientById(userId) });
+});
+
+const editCashTagSchema = z.object({
+  cashTag: z.string().trim().max(48),
+});
+
+app.patch('/api/admin/clients/:id/cashtag', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const parsed = editCashTagSchema.safeParse(req.body);
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid Cashtag value.' });
+  }
+
+  const existing = getClientById(userId);
+  if (!existing) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const normalizedTag = parsed.data.cashTag.trim();
+  db.prepare(`UPDATE users SET cash_tag = ? WHERE id = ?`).run(normalizedTag, userId);
+
+  createNotification(
+    userId,
+    'Cashtag Updated by Administrator',
+    normalizedTag
+      ? `Your account $Cashtag has been updated to ${normalizedTag}.`
+      : 'Your account $Cashtag has been cleared by an administrator.',
+    'account'
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'CLIENT_CASHTAG_UPDATED',
+    userId,
+    `Updated $Cashtag for ${existing.fullName} (${existing.clientCode}) to ${normalizedTag || '(empty)'}`
+  );
+
+  notifyClientSocket(userId, 'client:sync', { type: 'profile:updated' });
+  notifyAdminSockets('admin:sync', { type: 'client:updated', userId });
+  return res.json({ client: getClientById(userId) });
+});
+
+const accountStatusSchema = z.object({
+  accountStatus: z.enum(['active', 'suspended']),
+  reason: z.string().trim().max(240).optional(),
+});
+
+app.post('/api/admin/clients/:id/status', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const parsed = accountStatusSchema.safeParse(req.body);
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid status update request.' });
+  }
+
+  const existing = getClientById(userId);
+  if (!existing) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const nextStatus = parsed.data.accountStatus;
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(`UPDATE users SET account_status = ? WHERE id = ?`).run(nextStatus, userId);
+
+  if (nextStatus === 'suspended') {
+    db.prepare(`DELETE FROM sessions WHERE subject_type = 'client' AND subject_id = ?`).run(userId);
+  }
+
+  createNotification(
+    userId,
+    nextStatus === 'active' ? 'Account Activated' : 'Account Suspended',
+    nextStatus === 'active'
+      ? 'Your account status has been restored to active by an administrator.'
+      : `Your account has been suspended.${parsed.data.reason ? ` Reason: ${parsed.data.reason}` : ''}`,
+    'account'
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    nextStatus === 'active' ? 'CLIENT_ACTIVATED' : 'CLIENT_SUSPENDED',
+    userId,
+    `Set account status to ${nextStatus} for ${existing.fullName}${parsed.data.reason ? ` (${parsed.data.reason})` : ''}`
+  );
+  db.exec('COMMIT');
+
+  notifyClientSocket(userId, 'client:sync', { type: 'account:status', accountStatus: nextStatus });
+  notifyAdminSockets('admin:sync', { type: 'client:status', userId, accountStatus: nextStatus });
+  return res.json({ client: getClientById(userId) });
+});
+
+const noteSchema = z.object({
+  note: z.string().trim().min(2, 'Note cannot be empty.').max(1000),
+});
+
+app.post('/api/admin/clients/:id/notes', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const parsed = noteSchema.safeParse(req.body);
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid note payload.' });
+  }
+
+  const existing = getClientById(userId);
+  if (!existing) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO account_notes (user_id, admin_id, admin_email, note, created_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(userId, req.adminUser!.id, req.adminUser!.email, parsed.data.note, now);
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'CLIENT_NOTE_ADDED',
+    userId,
+    `Added administrative note on ${existing.fullName}`
+  );
+
+  return res.status(201).json({ notes: getAdminNotesForUser(userId) });
+});
+
+const adjustmentSchema = z.object({
+  transactionType: z.enum(['adjustment', 'refund']),
+  amount: z.number().finite().refine((v) => Math.abs(v) >= 0.01 && Math.abs(v) <= 100000, {
+    message: 'Amount must be between $0.01 and $100,000.00.',
+  }),
+  description: z.string().trim().min(3, 'Please provide a clear description.').max(240),
+});
+
+app.post('/api/admin/clients/:id/adjustment', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const parsed = adjustmentSchema.safeParse(req.body);
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: parsed.error?.issues[0]?.message || 'Invalid adjustment payload.' });
+  }
+
+  const client = getClientById(userId);
+  if (!client) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const amountCents = Math.round(parsed.data.amount * 100);
+  const refPrefix = parsed.data.transactionType === 'refund' ? 'RF' : 'AJ';
+  const reference = generateUniqueRef(refPrefix);
+  const now = new Date().toISOString();
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(
+    `INSERT INTO transactions (user_id, transaction_type, channel, amount, status, reference, description, created_at, updated_at)
+     VALUES (?, ?, 'Cash loading', ?, 'successful', ?, ?, ?, ?)`
+  ).run(userId, parsed.data.transactionType, amountCents, reference, parsed.data.description, now, now);
+
+  const formattedDollars = (Math.abs(amountCents) / 100).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  });
+  const label = parsed.data.transactionType === 'refund' ? 'Refund Issued' : 'Balance Adjustment';
+  createNotification(
+    userId,
+    label,
+    `${label} of ${amountCents < 0 ? '-' : '+'}${formattedDollars} (${reference}): ${parsed.data.description}`,
+    'transaction'
+  );
+
+  if (amountCents > 0) {
+    createNotification(
+      userId,
+      `Cash App Credit Sent to ${client.email}`,
+      `Email receipt dispatched to ${client.email} with Cash App badge for +${formattedDollars} (${reference}).`,
+      'loading_email'
+    );
+  }
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    parsed.data.transactionType === 'refund' ? 'REFUND_ISSUED' : 'BALANCE_ADJUSTMENT',
+    userId,
+    `${label} ${amountCents < 0 ? '-' : '+'}${formattedDollars} for ${client.fullName} (${reference})`
+  );
+  db.exec('COMMIT');
+
+  if (amountCents > 0) {
+    const updatedBal = calculateUserBalances(userId).availableBalance;
+    void trySendCashAppLoadEmail({
+      toEmail: client.email,
+      clientName: client.fullName,
+      amountFormatted: formattedDollars,
+      accountLabel: 'Account Balance',
+      destination: client.clientCode,
+      reference,
+      availableBalanceFormatted: (updatedBal / 100).toLocaleString('en-US', {
+        style: 'currency',
+        currency: 'USD',
+      }),
+    });
+  }
+
+  notifyClientSocket(userId, 'client:sync', { type: 'transaction:created', reference });
+  notifyAdminSockets('admin:sync', { type: 'transaction:created', userId, reference });
+
+  return res.status(201).json({
+    balances: calculateUserBalances(userId),
+  });
+});
+
+const requestPayoutAccountSchema = z.object({
+  prompt: z.string().trim().max(260).optional(),
+});
+
+app.post('/api/admin/clients/:id/request-payout-account', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const parsed = requestPayoutAccountSchema.safeParse(req.body || {});
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid client ID or prompt.' });
+  }
+
+  const client = getClientById(userId);
+  if (!client) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const promptText =
+    parsed.data.prompt?.trim() ||
+    'Please choose which receiving account you would like to use for your payment: Dollar Account, Bitcoin Account, or Cash App.';
+  const nowIso = new Date().toISOString();
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(
+    `UPDATE users
+     SET payout_choice_requested = 1,
+         payout_choice_prompt = ?,
+         payout_choice_updated_at = ?
+     WHERE id = ?`
+  ).run(promptText, nowIso, userId);
+
+  createNotification(
+    userId,
+    'Choose Payment Receiving Account',
+    promptText,
+    'account'
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'PAYOUT_ACCOUNT_REQUESTED',
+    userId,
+    `Asked ${client.fullName} (${client.clientCode}) to choose Dollar Account, Bitcoin Account, or Cash App`
+  );
+  db.exec('COMMIT');
+
+  notifyClientSocket(userId, 'client:sync', { type: 'payout_account:requested' });
+  notifyAdminSockets('admin:sync', { type: 'payout_account:requested', userId });
+  return res.json({ client: getClientById(userId) });
+});
+
+const adminLoadAccountSchema = z.object({
+  targetAccount: z.enum(['dollar', 'bitcoin', 'transfer']),
+  amount: z.number().finite().min(1, 'Minimum load amount is $1.00.').max(500000, 'Maximum load amount is $500,000.00.'),
+  destinationDetails: z.string().trim().max(160).optional().default(''),
+  description: z.string().trim().max(240).optional().default(''),
+  status: z.enum(['pending', 'approved', 'successful']).optional().default('successful'),
+});
+
+app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  const parsed = adminLoadAccountSchema.safeParse(req.body);
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: parsed.error?.issues[0]?.message || 'Invalid account load payload.' });
+  }
+
+  const amountCents = Math.round(parsed.data.amount * 100);
+  if (amountCents < 100) {
+    return res.status(400).json({ error: 'Minimum load amount is $1.00.' });
+  }
+
+  const loadStatus: 'pending' | 'approved' | 'successful' = parsed.data.status || 'successful';
+  const labelMap: Record<PayoutAccountType, string> = {
+    dollar: 'Dollar Account',
+    bitcoin: 'Bitcoin Account',
+    transfer: 'Cash App',
+  };
+  const targetAccount: PayoutAccountType = parsed.data.targetAccount;
+  const accountLabel = labelMap[targetAccount];
+  const reference = generateUniqueRef('LD');
+  const now = new Date().toISOString();
+  const formattedDollars = (amountCents / 100).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  });
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const client = getClientById(userId);
+    if (!client) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ error: 'Client not found.' });
+    }
+
+    const existingSaved =
+      targetAccount === 'dollar'
+        ? client.dollarAccount
+        : targetAccount === 'bitcoin'
+          ? client.bitcoinAccount
+          : client.transferAccount;
+
+    const customDest = parsed.data.destinationDetails.trim();
+    const resolvedDest = customDest || existingSaved || client.cashTag || accountLabel;
+
+    if (customDest && !existingSaved) {
+      if (targetAccount === 'dollar') {
+        db.prepare(`UPDATE users SET dollar_account = ? WHERE id = ?`).run(customDest, userId);
+      } else if (targetAccount === 'bitcoin') {
+        db.prepare(`UPDATE users SET bitcoin_account = ? WHERE id = ?`).run(customDest, userId);
+      } else {
+        db.prepare(`UPDATE users SET transfer_account = ? WHERE id = ?`).run(customDest, userId);
+      }
+    }
+
+    const description = parsed.data.description.trim() || `Loaded to ${accountLabel} (${resolvedDest})`;
+
+    db.prepare(
+      `INSERT INTO loading_requests (
+        user_id, amount, cash_tag, payment_reference, target_account, reference, status, description, reviewed_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      userId,
+      amountCents,
+      client.cashTag || accountLabel,
+      resolvedDest,
+      targetAccount,
+      reference,
+      loadStatus,
+      description,
+      req.adminUser!.email,
+      now,
+      now
+    );
+
+    db.prepare(
+      `INSERT INTO transactions (
+        user_id, transaction_type, channel, target_account, amount, status, reference, description, created_at, updated_at
+      ) VALUES (?, 'funds_loaded', 'Cash loading', ?, ?, ?, ?, ?, ?, ?)`
+    ).run(userId, targetAccount, amountCents, loadStatus, reference, description, now, now);
+
+    if (loadStatus === 'pending') {
+      createNotification(
+        userId,
+        `Funds Loaded (Pending Release) — ${formattedDollars}`,
+        `${formattedDollars} (${reference}) has been loaded to your ${accountLabel} via Cash loading as Pending. Withdrawal fee requirements apply when withdrawing funds.`,
+        'loading'
+      );
+    } else if (loadStatus === 'approved') {
+      createNotification(
+        userId,
+        `Cash Loading Approval Recorded — ${formattedDollars}`,
+        `${formattedDollars} (${reference}) to your ${accountLabel} (${resolvedDest}) via Cash loading is marked Approval and awaiting final credit.`,
+        'loading'
+      );
+    } else {
+      createNotification(
+        userId,
+        `Cash Deposit Credited · Confirmation Sent to ${client.email}`,
+        `${formattedDollars} (${reference}) has been credited to your ${accountLabel} (${resolvedDest}) via Cash loading. Email confirmation sent to ${client.email}.`,
+        'loading_email'
+      );
+    }
+
+    recordAdminAction(
+      req.adminUser!.id,
+      req.adminUser!.email,
+      'ADMIN_ACCOUNT_LOADED',
+      userId,
+      `Loaded ${formattedDollars} (${loadStatus}) to ${client.fullName}'s ${accountLabel} (${reference})`
+    );
+    db.exec('COMMIT');
+
+    const balances = calculateUserBalances(userId);
+    const emailDelivered =
+      loadStatus === 'successful'
+        ? await trySendCashAppLoadEmail({
+            toEmail: client.email,
+            clientName: client.fullName,
+            amountFormatted: formattedDollars,
+            accountLabel,
+            destination: resolvedDest,
+            reference,
+            availableBalanceFormatted: (balances.availableBalance / 100).toLocaleString('en-US', {
+              style: 'currency',
+              currency: 'USD',
+            }),
+          })
+        : false;
+
+    notifyClientSocket(userId, 'client:sync', { type: 'account:loaded', reference, targetAccount, status: loadStatus });
+    notifyAdminSockets('admin:sync', { type: 'account:loaded', userId, reference, targetAccount, status: loadStatus });
+
+    return res.status(201).json({
+      ok: true,
+      reference,
+      targetAccount,
+      status: loadStatus,
+      emailSentTo: client.email,
+      emailDelivered,
+      client: getClientById(userId),
+      balances,
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Admin account load error:', err);
+    return res.status(500).json({ error: 'Failed to load funds to client account.' });
+  }
+});
+
+app.get('/api/admin/loading-requests', requireAdmin, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT lr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+       FROM loading_requests lr
+       JOIN users u ON lr.user_id = u.id
+       ORDER BY lr.created_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return res.json({ loadingRequests: rows.map(mapLoadingRow) });
+});
+
+const statusChangeSchema = z.object({
+  status: z.enum(['pending', 'processing', 'approved', 'successful', 'on_hold', 'rejected']),
+  reason: z.string().trim().max(300).optional().default(''),
+});
+
+function formatStatusLabel(status: RequestStatus): string {
+  switch (status) {
+    case 'pending':
+      return 'Pending';
+    case 'processing':
+      return 'Processing';
+    case 'approved':
+      return 'Approval';
+    case 'successful':
+      return 'Credited';
+    case 'on_hold':
+      return 'On Hold';
+    case 'rejected':
+      return 'Failed';
+  }
+}
+
+app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
+  const reqId = Number(req.params.id);
+  const parsed = statusChangeSchema.safeParse(req.body);
+  if (!Number.isInteger(reqId) || reqId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid status update.' });
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT lr.*, u.full_name AS client_name, u.email AS client_email
+       FROM loading_requests lr
+       JOIN users u ON lr.user_id = u.id
+       WHERE lr.id = ?`
+    )
+    .get(reqId) as Record<string, unknown> | undefined;
+
+  if (!existing) {
+    return res.status(404).json({ error: 'Loading request not found.' });
+  }
+
+  const nextStatus = parsed.data.status;
+  const reason = parsed.data.reason.trim();
+  if ((nextStatus === 'on_hold' || nextStatus === 'rejected') && !reason) {
+    return res.status(400).json({
+      error: `Please provide a clear reason when marking a request as ${formatStatusLabel(nextStatus)}.`,
+    });
+  }
+
+  const now = new Date().toISOString();
+  const userId = Number(existing.user_id);
+  const reference = String(existing.reference);
+  const clientEmail = String(existing.client_email || '');
+  const clientName = String(existing.client_name || 'Client');
+  const amountDollars = (Number(existing.amount) / 100).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  });
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(
+    `UPDATE loading_requests
+     SET status = ?, hold_reason = ?, reviewed_by = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(nextStatus, reason || null, req.adminUser!.email, now, reqId);
+
+  db.prepare(
+    `UPDATE transactions
+     SET status = ?, hold_reason = ?, updated_at = ?
+     WHERE reference = ?`
+  ).run(nextStatus, reason || null, now, reference);
+
+  let notifTitle = `Loading Request ${formatStatusLabel(nextStatus)}`;
+  let notifMessage = `Your loading request ${reference} (${amountDollars}) is now ${formatStatusLabel(nextStatus)}.`;
+  let notifCat = 'loading';
+  if (nextStatus === 'successful') {
+    notifTitle = `Cash Deposit Credited · Confirmation Sent to ${clientEmail}`;
+    notifMessage = `Your funds ${reference} for ${amountDollars} have been verified and credited via Cash loading. Email confirmation sent to ${clientEmail}.`;
+    notifCat = 'loading_email';
+  } else if (nextStatus === 'approved') {
+    notifTitle = 'Loading Request Approval Recorded';
+    notifMessage = `Your loading request ${reference} for ${amountDollars} has received Approval and is queued for crediting.`;
+  } else if (nextStatus === 'processing') {
+    notifTitle = 'Loading Request Processing';
+    notifMessage = `Your loading request ${reference} for ${amountDollars} is currently processing.`;
+  } else if (nextStatus === 'on_hold') {
+    notifTitle = 'Loading Request On Hold';
+    notifMessage = `Your loading request ${reference} (${amountDollars}) was placed on hold. Reason: ${reason}`;
+  } else if (nextStatus === 'rejected') {
+    notifTitle = 'Loading Request Failed';
+    notifMessage = `Your loading request ${reference} (${amountDollars}) failed. Reason: ${reason}`;
+  }
+
+  createNotification(userId, notifTitle, notifMessage, notifCat);
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    `LOADING_${nextStatus.toUpperCase()}`,
+    userId,
+    `Set loading request ${reference} (${amountDollars}) for ${clientName} to ${nextStatus}${
+      reason ? ` — Reason: ${reason}` : ''
+    }`
+  );
+  db.exec('COMMIT');
+
+  let emailDelivered = false;
+  if (nextStatus === 'successful' && clientEmail) {
+    const balances = calculateUserBalances(userId);
+    const targetAcct = existing.target_account ? String(existing.target_account) : '';
+    const acctLabel =
+      targetAcct === 'bitcoin'
+        ? 'Bitcoin Account'
+        : targetAcct === 'transfer'
+          ? 'Cash App'
+          : 'Dollar Account';
+    emailDelivered = await trySendCashAppLoadEmail({
+      toEmail: clientEmail,
+      clientName,
+      amountFormatted: amountDollars,
+      accountLabel: acctLabel,
+      destination: String(existing.cash_tag || existing.payment_reference || acctLabel),
+      reference,
+      availableBalanceFormatted: (balances.availableBalance / 100).toLocaleString('en-US', {
+        style: 'currency',
+        currency: 'USD',
+      }),
+    });
+  }
+
+  notifyClientSocket(userId, 'client:sync', { type: 'loading:updated', reference, status: nextStatus });
+  notifyAdminSockets('admin:sync', { type: 'loading:updated', reference, status: nextStatus });
+
+  return res.json({
+    ok: true,
+    emailSentTo: nextStatus === 'successful' ? clientEmail : undefined,
+    emailDelivered: nextStatus === 'successful' ? emailDelivered : undefined,
+  });
+});
+
+app.get('/api/admin/withdrawal-requests', requireAdmin, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT wr.*, u.full_name AS client_name, u.client_code, u.email AS client_email, u.phone AS client_phone
+       FROM withdrawal_requests wr
+       JOIN users u ON wr.user_id = u.id
+       ORDER BY wr.created_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return res.json({ withdrawalRequests: rows.map(mapWithdrawalRow) });
+});
+
+app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const reqId = Number(req.params.id);
+  const parsed = statusChangeSchema.safeParse(req.body);
+  if (!Number.isInteger(reqId) || reqId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid status update.' });
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT wr.*, u.full_name AS client_name
+       FROM withdrawal_requests wr
+       JOIN users u ON wr.user_id = u.id
+       WHERE wr.id = ?`
+    )
+    .get(reqId) as Record<string, unknown> | undefined;
+
+  if (!existing) {
+    return res.status(404).json({ error: 'Withdrawal request not found.' });
+  }
+
+  const nextStatus = parsed.data.status;
+  const reason = parsed.data.reason.trim();
+  if ((nextStatus === 'on_hold' || nextStatus === 'rejected') && !reason) {
+    return res.status(400).json({
+      error: `Please provide a clear explanation when marking a withdrawal as ${formatStatusLabel(nextStatus)}.`,
+    });
+  }
+
+  const now = new Date().toISOString();
+  const userId = Number(existing.user_id);
+  const reference = String(existing.reference);
+  const amountDollars = (Number(existing.amount) / 100).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  });
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(
+    `UPDATE withdrawal_requests
+     SET status = ?, hold_reason = ?, reviewed_by = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(nextStatus, reason || null, req.adminUser!.email, now, reqId);
+
+  db.prepare(
+    `UPDATE transactions
+     SET status = ?, hold_reason = ?, updated_at = ?
+     WHERE reference = ?`
+  ).run(nextStatus, reason || null, now, reference);
+
+  let notifTitle = `Withdrawal ${formatStatusLabel(nextStatus)}`;
+  let notifMessage = `Your withdrawal request ${reference} (${amountDollars}) is now ${formatStatusLabel(nextStatus)}.`;
+  if (nextStatus === 'successful') {
+    notifTitle = 'Withdrawal Credited';
+    notifMessage = `Your payout of ${amountDollars} (${reference}) via ${String(existing.payout_method)} has been credited and verified.`;
+  } else if (nextStatus === 'approved') {
+    notifTitle = 'Withdrawal Approval Recorded';
+    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) has received Approval and is awaiting final release.`;
+  } else if (nextStatus === 'processing') {
+    notifTitle = 'Withdrawal Processing';
+    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) is currently being processed.`;
+  } else if (nextStatus === 'on_hold') {
+    notifTitle = 'Withdrawal Placed On Hold';
+    notifMessage = `Your withdrawal ${reference} (${amountDollars}) has been placed on hold. Explanation: ${reason}`;
+  } else if (nextStatus === 'rejected') {
+    notifTitle = 'Withdrawal Failed';
+    notifMessage = `Your withdrawal ${reference} (${amountDollars}) failed and reserved funds were returned to your available balance. Reason: ${reason}`;
+  }
+
+  createNotification(userId, notifTitle, notifMessage, 'withdrawal');
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    `WITHDRAWAL_${nextStatus.toUpperCase()}`,
+    userId,
+    `Set withdrawal ${reference} (${amountDollars}) for ${String(existing.client_name)} to ${nextStatus}${
+      reason ? ` — Reason: ${reason}` : ''
+    }`
+  );
+  db.exec('COMMIT');
+
+  notifyClientSocket(userId, 'client:sync', { type: 'withdrawal:updated', reference, status: nextStatus });
+  notifyAdminSockets('admin:sync', { type: 'withdrawal:updated', reference, status: nextStatus });
+
+  return res.json({ ok: true });
+});
+
+const withdrawalReasonSchema = z.object({
+  reason: z.string().trim().min(2, 'Please provide a clear reason (at least 2 characters).').max(300),
+});
+
+app.patch('/api/admin/withdrawal-requests/:id/reason', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const reqId = Number(req.params.id);
+  const parsed = withdrawalReasonSchema.safeParse(req.body);
+  if (!Number.isInteger(reqId) || reqId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: parsed.error?.issues[0]?.message || 'Please enter a valid reason.' });
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT wr.*, u.full_name AS client_name
+       FROM withdrawal_requests wr
+       JOIN users u ON wr.user_id = u.id
+       WHERE wr.id = ?`
+    )
+    .get(reqId) as Record<string, unknown> | undefined;
+
+  if (!existing) {
+    return res.status(404).json({ error: 'Withdrawal request not found.' });
+  }
+
+  const reason = parsed.data.reason.trim();
+  const now = new Date().toISOString();
+  const userId = Number(existing.user_id);
+  const reference = String(existing.reference);
+  const status = String(existing.status) as RequestStatus;
+  const amountDollars = (Number(existing.amount) / 100).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  });
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(
+    `UPDATE withdrawal_requests
+     SET hold_reason = ?, reviewed_by = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(reason, req.adminUser!.email, now, reqId);
+
+  db.prepare(
+    `UPDATE transactions
+     SET hold_reason = ?, updated_at = ?
+     WHERE reference = ?`
+  ).run(reason, now, reference);
+
+  createNotification(
+    userId,
+    status === 'rejected' ? 'Withdrawal Failed Reason Updated' : 'Withdrawal Reason Updated',
+    `Your ${formatStatusLabel(status)} withdrawal ${reference} (${amountDollars}) reason was updated: ${reason}`,
+    'withdrawal'
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'WITHDRAWAL_REASON_UPDATED',
+    userId,
+    `Updated ${formatStatusLabel(status)} reason for withdrawal ${reference} (${String(existing.client_name)}): ${reason}`
+  );
+  db.exec('COMMIT');
+
+  notifyClientSocket(userId, 'client:sync', { type: 'withdrawal:updated', reference, status });
+  notifyAdminSockets('admin:sync', { type: 'withdrawal:updated', reference, status });
+
+  return res.json({ ok: true, holdReason: reason });
+});
+
+app.get('/api/admin/transactions', requireAdmin, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT t.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+       FROM transactions t
+       JOIN users u ON t.user_id = u.id
+       ORDER BY t.created_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return res.json({ transactions: rows.map(mapTransactionRow) });
+});
+
+const adminSendNotificationSchema = z.object({
+  target: z.enum(['all', 'user']),
+  userId: z.number().int().positive().optional(),
+  title: z.string().trim().min(2, 'Title is required.').max(120),
+  message: z.string().trim().min(3, 'Message is required.').max(800),
+});
+
+app.post('/api/admin/notifications/send', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const parsed = adminSendNotificationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid notification payload.' });
+  }
+
+  const { target, userId, title, message } = parsed.data;
+  if (target === 'user') {
+    if (!userId) {
+      return res.status(400).json({ error: 'Please select a target client.' });
+    }
+    const client = getClientById(userId);
+    if (!client) {
+      return res.status(404).json({ error: 'Client not found.' });
+    }
+    createNotification(userId, title, message, 'admin_message');
+    recordAdminAction(
+      req.adminUser!.id,
+      req.adminUser!.email,
+      'NOTIFICATION_SENT',
+      userId,
+      `Sent message "${title}" to ${client.fullName}`
+    );
+    notifyClientSocket(userId, 'client:sync', { type: 'notification:new' });
+    return res.json({ sentCount: 1 });
+  }
+
+  const allUsers = db.prepare(`SELECT id FROM users`).all() as Array<{ id: number }>;
+  db.exec('BEGIN IMMEDIATE');
+  for (const row of allUsers) {
+    createNotification(Number(row.id), title, message, 'announcement');
+  }
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'ANNOUNCEMENT_BROADCAST',
+    null,
+    `Broadcast "${title}" to ${allUsers.length} clients`
+  );
+  db.exec('COMMIT');
+
+  broadcastAllClients('client:sync', { type: 'notification:new' });
+  return res.json({ sentCount: allUsers.length });
+});
+
+app.get('/api/admin/recovery-requests', requireAdmin, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT pr.*, u.full_name AS client_name, u.client_code
+       FROM password_recovery_requests pr
+       JOIN users u ON pr.user_id = u.id
+       ORDER BY pr.updated_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return res.json({
+    recoveryRequests: rows.map((row) => ({
+      id: Number(row.id),
+      userId: Number(row.user_id),
+      clientName: String(row.client_name),
+      clientCode: String(row.client_code),
+      email: String(row.email),
+      status: String(row.status),
+      dispatchedBy: row.dispatched_by ? String(row.dispatched_by) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    })),
+  });
+});
+
+function issueAdminRecoveryCode(userId: number, adminId: number | null, adminEmail: string, recoveryRequestId?: number) {
+  const client = getClientById(userId);
+  if (!client) return null;
+
+  const code = generateNumericCode(6);
+  const codeHash = hashToken(code);
+  const now = new Date();
+  const expires = new Date(now.getTime() + 30 * 60 * 1000);
+  const nowIso = now.toISOString();
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(`UPDATE password_reset_tokens SET used = 1 WHERE user_id = ? AND used = 0`).run(userId);
+  db.prepare(
+    `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, used, created_at)
+     VALUES (?, ?, ?, 0, ?)`
+  ).run(userId, codeHash, expires.toISOString(), nowIso);
+
+  if (recoveryRequestId) {
+    db.prepare(
+      `UPDATE password_recovery_requests SET status = 'code_sent', dispatched_by = ?, updated_at = ? WHERE id = ?`
+    ).run(adminEmail, nowIso, recoveryRequestId);
+  } else {
+    db.prepare(
+      `INSERT INTO password_recovery_requests (user_id, email, status, dispatched_by, created_at, updated_at)
+       VALUES (?, ?, 'code_sent', ?, ?, ?)`
+    ).run(userId, client.email, adminEmail, nowIso, nowIso);
+  }
+
+  createNotification(
+    userId,
+    'Recovery Code Issued',
+    `An administrator generated a 6-digit password recovery code for dispatch to ${client.email}.`,
+    'security'
+  );
+  recordAdminAction(
+    adminId,
+    adminEmail,
+    'RECOVERY_CODE_DISPATCHED',
+    userId,
+    `Issued 6-digit recovery code for ${client.fullName} (${client.email})`
+  );
+  db.exec('COMMIT');
+
+  pendingAdminRecoveryCodes.set(client.email.toLowerCase(), {
+    code,
+    expiresAt: expires.getTime(),
+  });
+  notifyAdminSockets('admin:sync', { type: 'recovery:code_sent', userId });
+  return {
+    code,
+    email: client.email,
+    clientName: client.fullName,
+    expiresAt: expires.toISOString(),
+  };
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function trySendCashAppLoadEmail(params: {
+  toEmail: string;
+  clientName: string;
+  amountFormatted: string;
+  accountLabel: string;
+  destination: string;
+  reference: string;
+  availableBalanceFormatted: string;
+}): Promise<boolean> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const fromEmail = process.env.EMAIL_FROM?.trim();
+  if (!apiKey || !fromEmail) return false;
+  try {
+    const safeName = escapeHtml(params.clientName);
+    const safeAmount = escapeHtml(params.amountFormatted);
+    const safeAccount = escapeHtml(params.accountLabel);
+    const safeDest = escapeHtml(params.destination);
+    const safeRef = escapeHtml(params.reference);
+    const safeAvail = escapeHtml(params.availableBalanceFormatted);
+    const html = `
+      <div style="background:#0a0a0a;padding:32px 16px;font-family:Inter,Arial,sans-serif;color:#ffffff;">
+        <div style="max-width:520px;margin:0 auto;background:#111111;border:1px solid #222222;border-radius:18px;padding:28px;">
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:22px;">
+            <div style="width:44px;height:44px;border-radius:12px;background:#00D632;color:#000000;font-size:24px;font-weight:800;line-height:44px;text-align:center;display:inline-block;">$</div>
+            <div style="display:inline-block;vertical-align:middle;">
+              <div style="font-size:16px;font-weight:800;letter-spacing:-0.02em;color:#ffffff;">CASH · Cash loading</div>
+              <div style="font-size:12px;color:#00D632;font-weight:600;">Deposit Confirmation</div>
+            </div>
+          </div>
+          <p style="font-size:14px;color:#e5e5e5;margin:0 0 12px;">Hello ${safeName},</p>
+          <p style="font-size:14px;color:#a1a1a1;line-height:1.6;margin:0 0 20px;">
+            Funds have been loaded directly to your account via <strong style="color:#ffffff;">Cash loading</strong>.
+          </p>
+          <div style="background:#171717;border:1px solid #262626;border-radius:14px;padding:18px;margin-bottom:20px;">
+            <div style="font-size:12px;color:#a1a1a1;margin-bottom:4px;">Amount Loaded</div>
+            <div style="font-size:28px;font-weight:800;color:#00D632;margin-bottom:14px;">${safeAmount}</div>
+            <table style="width:100%;border-collapse:collapse;font-size:13px;">
+              <tr><td style="padding:5px 0;color:#a1a1a1;">Receiving Account</td><td style="padding:5px 0;color:#ffffff;text-align:right;font-weight:600;">${safeAccount}</td></tr>
+              <tr><td style="padding:5px 0;color:#a1a1a1;">Destination</td><td style="padding:5px 0;color:#ffffff;text-align:right;font-family:monospace;">${safeDest}</td></tr>
+              <tr><td style="padding:5px 0;color:#a1a1a1;">Reference</td><td style="padding:5px 0;color:#ffffff;text-align:right;font-family:monospace;">${safeRef}</td></tr>
+              <tr><td style="padding:5px 0;color:#a1a1a1;">Available Balance</td><td style="padding:5px 0;color:#00D632;text-align:right;font-weight:700;">${safeAvail}</td></tr>
+            </table>
+          </div>
+          <p style="font-size:12px;color:#737373;margin:0;">
+            Sign in to your CASH portal anytime to review your balance and transaction history.
+          </p>
+        </div>
+      </div>
+    `;
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [params.toEmail],
+        subject: `Cash loading: ${params.amountFormatted} Loaded to Your ${params.accountLabel}`,
+        html,
+        text: `Hello ${params.clientName},\n\n${params.amountFormatted} (${params.reference}) has been loaded to your ${params.accountLabel} (${params.destination}) via Cash loading.\nAvailable Balance: ${params.availableBalanceFormatted}\n`,
+      }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function trySendRecoveryEmail(toEmail: string, clientName: string, code: string): Promise<boolean> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const fromEmail = process.env.EMAIL_FROM?.trim();
+  if (!apiKey || !fromEmail) return false;
+  try {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [toEmail],
+        subject: 'CASH Account Password Recovery Code',
+        text: `Hello ${clientName},\n\nYour 6-digit CASH password recovery verification code is: ${code}\n\nEnter this code in the Recovery tab on CASH to reset your password. This code expires in 30 minutes.\n`,
+      }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+app.post('/api/admin/recovery-requests/:id/send-code', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
+  const reqId = Number(req.params.id);
+  if (!Number.isInteger(reqId) || reqId <= 0) {
+    return res.status(400).json({ error: 'Invalid recovery request ID.' });
+  }
+  const row = db
+    .prepare(`SELECT id, user_id FROM password_recovery_requests WHERE id = ?`)
+    .get(reqId) as { id: number; user_id: number } | undefined;
+  if (!row) {
+    return res.status(404).json({ error: 'Recovery request not found.' });
+  }
+  const result = issueAdminRecoveryCode(Number(row.user_id), req.adminUser!.id, req.adminUser!.email, reqId);
+  if (!result) {
+    return res.status(404).json({ error: 'Client account not found.' });
+  }
+  const emailDelivered = await trySendRecoveryEmail(result.email, result.clientName, result.code);
+  return res.json({ ...result, emailDelivered });
+});
+
+app.post('/api/admin/clients/:id/recovery-code', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid client ID.' });
+  }
+  const result = issueAdminRecoveryCode(userId, req.adminUser!.id, req.adminUser!.email);
+  if (!result) {
+    return res.status(404).json({ error: 'Client account not found.' });
+  }
+  const emailDelivered = await trySendRecoveryEmail(result.email, result.clientName, result.code);
+  return res.json({ ...result, emailDelivered });
+});
+
+// ---------- ADMIN DEMO ACTIVITY MANAGEMENT ----------
+
+const demoActivitySchema = z.object({
+  clientName: z.string().trim().min(2, 'Client name is required.').max(80),
+  cashTag: z.string().trim().max(40).optional().default(''),
+  message: z.string().trim().min(4, 'Activity message is required.').max(220),
+  avatarUrl: z.string().trim().optional(),
+  avatarDataUrl: z.string().optional(),
+  active: z.boolean().optional().default(true),
+});
+
+app.get('/api/admin/demo-activities', requireAdmin, (_req, res) => {
+  return res.json({ activities: getDemoActivities(false) });
+});
+
+app.post('/api/admin/demo-activities', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const parsed = demoActivitySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid demo activity payload.' });
+  }
+
+  let resolvedAvatar = '/src/assets/images/demo_client_david_1796140184345.jpg';
+  if (parsed.data.avatarDataUrl) {
+    const saved = saveValidatedAvatarDataUrl(parsed.data.avatarDataUrl, 'demo');
+    if (!saved) {
+      return res.status(400).json({ error: 'Uploaded image must be a valid PNG, JPEG, or WebP under 1.2MB.' });
+    }
+    resolvedAvatar = saved;
+  } else if (
+    parsed.data.avatarUrl &&
+    (parsed.data.avatarUrl.startsWith('/src/assets/images/') || parsed.data.avatarUrl.startsWith('/api/avatars/'))
+  ) {
+    resolvedAvatar = parsed.data.avatarUrl;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const maxRow = db.prepare(`SELECT COALESCE(MAX(sort_order), 0) AS m FROM demo_activities`).get() as { m: number };
+
+  db.prepare(
+    `INSERT INTO demo_activities (client_name, cash_tag, avatar_url, message, activity_date, active, sort_order, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    parsed.data.clientName,
+    parsed.data.cashTag,
+    resolvedAvatar,
+    parsed.data.message,
+    today,
+    parsed.data.active ? 1 : 0,
+    Number(maxRow.m) + 1,
+    nowIso
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'DEMO_ACTIVITY_CREATED',
+    null,
+    `Added daily demo activity for ${parsed.data.clientName}`
+  );
+  notifyAdminSockets('admin:sync', { type: 'demo:updated' });
+  return res.status(201).json({ activities: getDemoActivities(false) });
+});
+
+app.patch('/api/admin/demo-activities/:id', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const id = Number(req.params.id);
+  const parsed = demoActivitySchema.partial().safeParse(req.body);
+  if (!Number.isInteger(id) || id <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid demo activity update.' });
+  }
+
+  const existing = db.prepare(`SELECT * FROM demo_activities WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    return res.status(404).json({ error: 'Demo activity item not found.' });
+  }
+
+  let nextAvatar = String(existing.avatar_url);
+  if (parsed.data.avatarDataUrl) {
+    const saved = saveValidatedAvatarDataUrl(parsed.data.avatarDataUrl, 'demo');
+    if (!saved) {
+      return res.status(400).json({ error: 'Invalid uploaded image.' });
+    }
+    nextAvatar = saved;
+  } else if (
+    parsed.data.avatarUrl &&
+    (parsed.data.avatarUrl.startsWith('/src/assets/images/') || parsed.data.avatarUrl.startsWith('/api/avatars/'))
+  ) {
+    nextAvatar = parsed.data.avatarUrl;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE demo_activities
+     SET client_name = ?, cash_tag = ?, avatar_url = ?, message = ?, active = ?, activity_date = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(
+    parsed.data.clientName ?? String(existing.client_name),
+    parsed.data.cashTag !== undefined ? parsed.data.cashTag : String(existing.cash_tag || ''),
+    nextAvatar,
+    parsed.data.message ?? String(existing.message),
+    parsed.data.active !== undefined ? (parsed.data.active ? 1 : 0) : Number(existing.active),
+    today,
+    nowIso,
+    id
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'DEMO_ACTIVITY_UPDATED',
+    null,
+    `Updated daily demo activity #${id}`
+  );
+  notifyAdminSockets('admin:sync', { type: 'demo:updated' });
+  return res.json({ activities: getDemoActivities(false) });
+});
+
+app.delete('/api/admin/demo-activities/:id', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid demo activity ID.' });
+  }
+  db.prepare(`DELETE FROM demo_activities WHERE id = ?`).run(id);
+  recordAdminAction(req.adminUser!.id, req.adminUser!.email, 'DEMO_ACTIVITY_DELETED', null, `Deleted demo activity #${id}`);
+  notifyAdminSockets('admin:sync', { type: 'demo:updated' });
+  return res.json({ activities: getDemoActivities(false) });
+});
+
+app.post('/api/admin/demo-activities/refresh-daily', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  db.prepare(`UPDATE demo_activities SET activity_date = ?, updated_at = ?`).run(today, nowIso);
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'DEMO_ACTIVITY_DAILY_REFRESH',
+    null,
+    `Refreshed daily demo activity feed for ${today}`
+  );
+  notifyAdminSockets('admin:sync', { type: 'demo:updated' });
+  return res.json({ activities: getDemoActivities(false) });
+});
+
+// ---------- ADMIN SECURITY CONTROLS ----------
+
+app.get('/api/admin/security-summary', requireAdmin, (_req, res) => {
+  const nowIso = new Date().toISOString();
+  const activeSessions = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE subject_type = 'admin' AND expires_at > ?`)
+    .get(nowIso) as { cnt: number };
+  const clientSessions = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE subject_type = 'client' AND expires_at > ?`)
+    .get(nowIso) as { cnt: number };
+  res.json({
+    activeAdminSessions: Number(activeSessions.cnt),
+    activeClientSessions: Number(clientSessions.cnt),
+    lockoutsActive: Array.from(adminLockouts.values()).filter((v) => v.lockedUntil > Date.now()).length,
+  });
+});
+
+app.post('/api/admin/sessions/revoke-all', requireAdmin, (req: AuthedAdminRequest, res) => {
+  db.prepare(`DELETE FROM sessions WHERE subject_type = 'admin' AND token_hash != ?`).run(req.sessionTokenHash || '');
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'ADMIN_SESSIONS_REVOKED',
+    null,
+    'Revoked all other active administrator sessions'
+  );
+  return res.json({ message: 'All other administrator sessions have been signed out.' });
+});
+
+app.get('/api/admin/audit-logs', requireAdmin, (_req, res) => {
+  return res.json({ logs: getRecentAdminLogs(150) });
+});
+
+app.post('/api/admin/settings/password', requireAdmin, (req: AuthedAdminRequest, res) => {
+  const { envPass } = getEnvAdminCredentials();
+  if (envPass.length > 0) {
+    return res.status(400).json({
+      error: 'Admin password is managed by environment configuration (ADMIN_PASSWORD).',
+    });
+  }
+
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password input.' });
+  }
+
+  const adminId = req.adminUser!.id;
+  if (!adminId) {
+    return res.status(400).json({ error: 'Unable to resolve admin record.' });
+  }
+
+  const adminRow = db
+    .prepare(`SELECT password_hash FROM admin_users WHERE id = ?`)
+    .get(adminId) as { password_hash: string } | undefined;
+
+  if (!adminRow || !verifyPassword(parsed.data.currentPassword, adminRow.password_hash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  const newHash = hashPassword(parsed.data.newPassword);
+  db.prepare(`UPDATE admin_users SET password_hash = ? WHERE id = ?`).run(newHash, adminId);
+  recordAdminAction(adminId, req.adminUser!.email, 'ADMIN_PASSWORD_CHANGED', null, 'Administrator rotated login password');
+
+  return res.json({ message: 'Administrator password updated successfully.' });
+});
+
+app.get('/api/admin/fee-settings', requireAdmin, (_req, res) => {
+  return res.json({ feeSettings: getPlatformFeeSettings() });
+});
+
+const feeSettingsSchema = z.object({
+  withdrawalFeeUsd: z.number().finite().min(0, 'Withdrawal fee cannot be negative.').max(100000),
+  feeBitcoinWallet: z.string().trim().max(160).optional().default(''),
+  feeGiftCardInstructions: z.string().trim().max(400).optional().default(''),
+  adminContactEmail: z.string().trim().max(160).optional().default(''),
+  adminContactHandle: z.string().trim().max(120).optional().default(''),
+  adminContactNote: z.string().trim().max(400).optional().default(''),
+});
+
+app.patch('/api/admin/fee-settings', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const parsed = feeSettingsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid fee settings.' });
+  }
+
+  const feeCents = Math.round(parsed.data.withdrawalFeeUsd * 100);
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE platform_settings
+     SET withdrawal_fee_cents = ?,
+         fee_bitcoin_wallet = ?,
+         fee_gift_card_instructions = ?,
+         admin_contact_email = ?,
+         admin_contact_handle = ?,
+         admin_contact_note = ?,
+         updated_at = ?
+     WHERE id = 1`
+  ).run(
+    feeCents,
+    parsed.data.feeBitcoinWallet,
+    parsed.data.feeGiftCardInstructions,
+    parsed.data.adminContactEmail,
+    parsed.data.adminContactHandle,
+    parsed.data.adminContactNote,
+    now
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'FEE_SETTINGS_UPDATED',
+    null,
+    `Updated withdrawal fee to ${formatWholeOrCentsFee(feeCents)}${parsed.data.feeBitcoinWallet ? ` and BTC wallet` : ''}`
+  );
+
+  broadcastAllClients('client:sync', { type: 'fee_settings:updated' });
+  notifyAdminSockets('admin:sync', { type: 'fee_settings:updated' });
+
+  return res.json({ feeSettings: getPlatformFeeSettings() });
+});
+
+app.get('/api/admin/fee-payments', requireAdmin, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT fp.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+       FROM withdrawal_fee_payments fp
+       JOIN users u ON fp.user_id = u.id
+       ORDER BY fp.created_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return res.json({ feePayments: rows.map(mapFeePaymentRow) });
+});
+
+const feePaymentStatusSchema = z.object({
+  status: z.enum(['verified', 'rejected']),
+  adminNote: z.string().trim().max(300).optional().default(''),
+});
+
+app.post('/api/admin/fee-payments/:id/status', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const paymentId = Number(req.params.id);
+  const parsed = feePaymentStatusSchema.safeParse(req.body);
+  if (!Number.isInteger(paymentId) || paymentId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: 'Invalid fee payment status update.' });
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT fp.*, u.full_name AS client_name
+       FROM withdrawal_fee_payments fp
+       JOIN users u ON fp.user_id = u.id
+       WHERE fp.id = ?`
+    )
+    .get(paymentId) as Record<string, unknown> | undefined;
+
+  if (!existing) {
+    return res.status(404).json({ error: 'Fee payment record not found.' });
+  }
+
+  const now = new Date().toISOString();
+  const userId = Number(existing.user_id);
+  const feeLabel = formatWholeOrCentsFee(Number(existing.amount_cents));
+  const methodLabel =
+    String(existing.payment_method) === 'cash_app'
+      ? 'Cash App'
+      : String(existing.payment_method) === 'bitcoin'
+        ? 'Bitcoin'
+        : 'Gift Card';
+  const note = parsed.data.adminNote.trim() || null;
+
+  db.prepare(
+    `UPDATE withdrawal_fee_payments
+     SET status = ?, admin_note = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(parsed.data.status, note, now, paymentId);
+
+  createNotification(
+    userId,
+    parsed.data.status === 'verified' ? 'Withdrawal Fee Payment Verified' : 'Withdrawal Fee Payment Failed',
+    parsed.data.status === 'verified'
+      ? `Your ${methodLabel} withdrawal fee payment of ${feeLabel} has been verified.${note ? ` Note: ${note}` : ''}`
+      : `Your ${methodLabel} withdrawal fee payment of ${feeLabel} failed verification.${note ? ` Reason: ${note}` : ' Please submit an updated payment option.'}`,
+    'withdrawal'
+  );
+
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    `FEE_PAYMENT_${parsed.data.status === 'rejected' ? 'FAILED' : 'VERIFIED'}`,
+    userId,
+    `${parsed.data.status === 'verified' ? 'Verified' : 'Marked Failed'} ${methodLabel} withdrawal fee (${feeLabel}) for ${String(existing.client_name)}`
+  );
+
+  notifyClientSocket(userId, 'client:sync', { type: 'fee_payment:updated', status: parsed.data.status });
+  notifyAdminSockets('admin:sync', { type: 'fee_payment:updated', paymentId });
+
+  return res.json({ ok: true });
+});
+
+app.get('/api/admin/contact-inquiries', requireAdmin, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT ci.*, u.full_name AS client_name, u.client_code, u.email AS client_email
+       FROM admin_contact_inquiries ci
+       JOIN users u ON ci.user_id = u.id
+       ORDER BY ci.created_at DESC LIMIT 100`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return res.json({ inquiries: rows.map(mapContactInquiryRow) });
+});
+
+// ---------- VITE / STATIC SERVING ----------
+
+app.get('/api/health', async (_req, res) => {
+  const supabase = await checkSupabaseHealth();
+  res.json({ ok: true, supabase });
+});
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
+});
+
+app.get('/favicon.ico', (_req, res) => {
+  const distFavicon = path.join(ROOT_DIR, 'dist', 'favicon.ico');
+  if (fs.existsSync(distFavicon)) {
+    return res.sendFile(distFavicon);
+  }
+  return res.status(204).end();
+});
+
+async function startServer() {
+  await ensureBackendReady();
+  const server = http.createServer(app);
+  attachWebSocketServer(server);
+
+  const distDir = path.resolve(ROOT_DIR, 'dist');
+  const isProd = process.env.NODE_ENV !== 'development' && fs.existsSync(distDir);
+
+  if (!isProd) {
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(vitePkg);
+    const vite = await createViteServer({
+      root: ROOT_DIR,
+      server: { middlewareMode: true, hmr: false, ws: false, allowedHosts: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`CASH server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectEntry && !isServerlessRuntime) {
+  startServer().catch((err) => {
+    console.error('Failed to start CASH server:', err);
+    process.exit(1);
+  });
+}
