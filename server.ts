@@ -87,6 +87,12 @@ export { app };
 
 app.set('trust proxy', 1);
 app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(self)');
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
+  }
   const configuredAppUrl = process.env.APP_URL?.trim();
   const origin = req.headers.origin;
   if (origin && configuredAppUrl) {
