@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { Bitcoin, DollarSign } from 'lucide-react';
 import { motion } from 'motion/react';
 
@@ -11,10 +11,6 @@ const DOLLAR_COIN_IMG = '/src/assets/images/real_dollar_coin_1796153460252.jpg';
 const MERGED_SEAL_IMG = '/src/assets/images/real_cash_merged_seal_1796153460486.jpg';
 
 export function CurrencySplashLoader({ onComplete }: CurrencySplashLoaderProps) {
-  const [btcImgErr, setBtcImgErr] = useState(false);
-  const [usdImgErr, setUsdImgErr] = useState(false);
-  const [mergedImgErr, setMergedImgErr] = useState(false);
-
   useEffect(() => {
     const prefersReduced =
       typeof window !== 'undefined' &&
@@ -60,17 +56,18 @@ export function CurrencySplashLoader({ onComplete }: CurrencySplashLoaderProps) 
           transition={{ duration: 1.6, times: [0, 0.55, 0.84, 1], ease: 'easeInOut' }}
           className="absolute w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden shadow-[0_0_38px_rgba(245,185,66,0.45)] bg-gradient-to-br from-amber-300 via-amber-500 to-amber-700 flex items-center justify-center"
         >
-          {!btcImgErr ? (
-            <img
-              src={BITCOIN_COIN_IMG}
-              alt="Gold Bitcoin coin"
-              referrerPolicy="no-referrer"
-              onError={() => setBtcImgErr(true)}
-              className="w-full h-full object-cover scale-110"
-            />
-          ) : (
+          <img
+            src={BITCOIN_COIN_IMG}
+            alt="Gold Bitcoin coin"
+            referrerPolicy="no-referrer"
+            onError={(e) => {
+              e.currentTarget.style.display = 'none';
+            }}
+            className="w-full h-full object-cover scale-110"
+          />
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none -z-10">
             <Bitcoin className="w-11 h-11 text-black stroke-[2.4]" />
-          )}
+          </div>
         </motion.div>
 
         {/* Right Real US Dollar Coin rolling & turning inward */}
@@ -85,17 +82,18 @@ export function CurrencySplashLoader({ onComplete }: CurrencySplashLoaderProps) 
           transition={{ duration: 1.6, times: [0, 0.55, 0.84, 1], ease: 'easeInOut' }}
           className="absolute w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden shadow-[0_0_38px_rgba(0,214,50,0.48)] bg-gradient-to-br from-[#2BFF5D] via-[#00D632] to-[#008E21] flex items-center justify-center"
         >
-          {!usdImgErr ? (
-            <img
-              src={DOLLAR_COIN_IMG}
-              alt="United States Dollar currency medallion"
-              referrerPolicy="no-referrer"
-              onError={() => setUsdImgErr(true)}
-              className="w-full h-full object-cover scale-110"
-            />
-          ) : (
+          <img
+            src={DOLLAR_COIN_IMG}
+            alt="United States Dollar currency medallion"
+            referrerPolicy="no-referrer"
+            onError={(e) => {
+              e.currentTarget.style.display = 'none';
+            }}
+            className="w-full h-full object-cover scale-110"
+          />
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none -z-10">
             <DollarSign className="w-11 h-11 text-black stroke-[2.7]" />
-          )}
+          </div>
         </motion.div>
 
         {/* Merge Shockwave Ring */}
@@ -114,25 +112,24 @@ export function CurrencySplashLoader({ onComplete }: CurrencySplashLoaderProps) 
           transition={{ delay: 1.35, duration: 0.72, ease: 'easeOut' }}
           className="relative z-10 w-32 h-32 sm:w-36 sm:h-36 rounded-full overflow-hidden shadow-[0_0_72px_rgba(0,214,50,0.52)] border border-amber-300/35 bg-[#00D632] flex flex-col items-center justify-center"
         >
-          {!mergedImgErr ? (
-            <img
-              src={MERGED_SEAL_IMG}
-              alt="CASH Unified Dollar and Bitcoin Currency Seal"
-              referrerPolicy="no-referrer"
-              onError={() => setMergedImgErr(true)}
-              className="w-full h-full object-cover scale-110"
-            />
-          ) : (
-            <>
-              <div className="flex items-center justify-center gap-0.5 text-black">
-                <DollarSign className="w-6 h-6 stroke-[2.8]" />
-                <Bitcoin className="w-6 h-6 stroke-[2.6]" />
-              </div>
-              <span className="font-display font-extrabold text-base tracking-tight text-black mt-0.5">
-                CASH
-              </span>
-            </>
-          )}
+          <img
+            src={MERGED_SEAL_IMG}
+            alt="CASH Unified Dollar and Bitcoin Currency Seal"
+            referrerPolicy="no-referrer"
+            onError={(e) => {
+              e.currentTarget.style.display = 'none';
+            }}
+            className="w-full h-full object-cover scale-110"
+          />
+          <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none -z-10">
+            <div className="flex items-center justify-center gap-0.5 text-black">
+              <DollarSign className="w-6 h-6 stroke-[2.8]" />
+              <Bitcoin className="w-6 h-6 stroke-[2.6]" />
+            </div>
+            <span className="font-display font-extrabold text-base tracking-tight text-black mt-0.5">
+              CASH
+            </span>
+          </div>
         </motion.div>
       </div>
 
@@ -164,4 +161,3 @@ export function CurrencySplashLoader({ onComplete }: CurrencySplashLoaderProps) 
     </motion.div>
   );
 }
-

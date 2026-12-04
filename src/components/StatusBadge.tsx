@@ -10,7 +10,7 @@ export function StatusBadge({ status }: StatusBadgeProps) {
   switch (status) {
     case 'approved':
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#009924] dark:text-[#00D632] whitespace-nowrap">
           <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
           <span>{formatStatusLabel(status)}</span>
         </span>

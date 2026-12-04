@@ -53,7 +53,7 @@ export function formatStatusLabel(status: RequestStatus): string {
     case 'processing':
       return 'Processing';
     case 'approved':
-      return 'Approval';
+      return 'Approved';
     case 'successful':
       return 'Credited';
     case 'on_hold':

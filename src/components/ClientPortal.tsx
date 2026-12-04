@@ -1178,6 +1178,45 @@ export function ClientPortal({
                 </div>
               </motion.section>
 
+              {/* Account Payout & Approval Summary */}
+              <motion.section
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.3, delay: 0.1 }}
+                className="rounded-2xl bg-white dark:bg-[#121212] border border-neutral-200 dark:border-[#222222] p-5 sm:p-6 shadow-sm"
+              >
+                <div className="flex items-center justify-between mb-4 pb-3 border-b border-neutral-100 dark:border-[#1E1E1E]">
+                  <div>
+                    <h3 className="font-display text-sm sm:text-base font-bold text-neutral-900 dark:text-white">
+                      Payout & Approval Summary
+                    </h3>
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1]">
+                      Overview of approved payouts, amounts withdrawn, and remaining balance.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Amount Withdrawn</p>
+                    <p className="text-xl font-bold font-mono tabular-nums text-neutral-900 dark:text-white">
+                      {formatCurrency(data.balances.totalWithdrawn)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Approved & Paid to Account</p>
+                    <p className="text-xl font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632]">
+                      {formatCurrency(data.balances.totalLoaded)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl p-3.5 bg-neutral-50 dark:bg-[#181818] border border-neutral-200 dark:border-[#222222]">
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] mb-1">Remaining Available Balance</p>
+                    <p className="text-xl font-bold font-mono tabular-nums text-[#009924] dark:text-[#00D632]">
+                      {formatCurrency(data.balances.availableBalance)}
+                    </p>
+                  </div>
+                </div>
+              </motion.section>
+
               {/* Quick Action Grid */}
               <section>
                 <h2 className="font-display text-base font-semibold mb-4 text-neutral-900 dark:text-white">
@@ -2898,7 +2937,7 @@ export function ClientPortal({
                     <Clock className="w-4 h-4 text-[#00D632] shrink-0 mt-0.5" />
                     <span>
                       {selectedTx.transactionType === 'withdrawal' || hasWithdrawnMoney
-                        ? `A withdrawal fee of ${feeAmountText} must be paid before the withdrawal can be processed.`
+                        ? `A withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment.`
                         : 'Withdrawal fee payment options apply once a withdrawal request is submitted.'}
                     </span>
                   </div>
@@ -2983,9 +3022,7 @@ export function ClientPortal({
 
               {hasWithdrawnMoney && (
                 <div className="rounded-xl p-4 bg-gradient-to-br from-[#051409] via-[#0B2813] to-[#11391C] border border-[#00D632]/70 text-xs text-white leading-relaxed shadow-[0_0_20px_rgba(0,214,50,0.16)]">
-                  A withdrawal fee of{' '}
-                  <strong className="text-[#00D632] font-mono tabular-nums">{feeAmountText}</strong>{' '}
-                  must be paid before the withdrawal can be processed. Choose an option below to submit payment or request payment details.
+                  A withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment. Choose an option below to submit payment or request payment details.
                 </div>
               )}
 

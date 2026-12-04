@@ -814,7 +814,7 @@ app.post('/api/client/withdrawals', requireClient, requireActiveClient, mutation
     createNotification(
       user.id,
       'Withdrawal Request Submitted',
-      `A withdrawal fee of ${feeLabel} must be paid before the withdrawal can be processed. Reference: ${reference} (${formattedDollars}).`,
+      `A withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment. Reference: ${reference} (${formattedDollars}).`,
       'withdrawal'
     );
 
@@ -1654,6 +1654,9 @@ const editClientSchema = z.object({
   country: z.string().trim().min(2).max(100),
   countryCode: z.string().trim().min(1).max(12),
   cashTag: z.string().trim().max(48).optional(),
+  dollarAccount: z.string().trim().max(160).optional(),
+  bitcoinAccount: z.string().trim().max(160).optional(),
+  transferAccount: z.string().trim().max(160).optional(),
 });
 
 app.patch('/api/admin/clients/:id', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
@@ -1677,12 +1680,26 @@ app.patch('/api/admin/clients/:id', requireAdmin, mutationLimiter, (req: AuthedA
   }
 
   const nextCashTag = parsed.data.cashTag !== undefined ? parsed.data.cashTag : existing.cashTag;
+  const nextDollarAccount = parsed.data.dollarAccount !== undefined ? parsed.data.dollarAccount : existing.dollarAccount;
+  const nextBitcoinAccount = parsed.data.bitcoinAccount !== undefined ? parsed.data.bitcoinAccount : existing.bitcoinAccount;
+  const nextTransferAccount = parsed.data.transferAccount !== undefined ? parsed.data.transferAccount : existing.transferAccount;
 
   db.prepare(
     `UPDATE users
-     SET full_name = ?, email = ?, phone = ?, country = ?, country_code = ?, cash_tag = ?
+     SET full_name = ?, email = ?, phone = ?, country = ?, country_code = ?, cash_tag = ?, dollar_account = ?, bitcoin_account = ?, transfer_account = ?
      WHERE id = ?`
-  ).run(parsed.data.fullName, normalizedEmail, parsed.data.phone, parsed.data.country, parsed.data.countryCode, nextCashTag, userId);
+  ).run(
+    parsed.data.fullName,
+    normalizedEmail,
+    parsed.data.phone,
+    parsed.data.country,
+    parsed.data.countryCode,
+    nextCashTag,
+    nextDollarAccount,
+    nextBitcoinAccount,
+    nextTransferAccount,
+    userId
+  );
 
   recordAdminAction(
     req.adminUser!.id,
@@ -1715,15 +1732,6 @@ app.patch('/api/admin/clients/:id/cashtag', requireAdmin, mutationLimiter, (req:
 
   const normalizedTag = parsed.data.cashTag.trim();
   db.prepare(`UPDATE users SET cash_tag = ? WHERE id = ?`).run(normalizedTag, userId);
-
-  createNotification(
-    userId,
-    'Cashtag Updated by Administrator',
-    normalizedTag
-      ? `Your account $Cashtag has been updated to ${normalizedTag}.`
-      : 'Your account $Cashtag has been cleared by an administrator.',
-    'account'
-  );
 
   recordAdminAction(
     req.adminUser!.id,

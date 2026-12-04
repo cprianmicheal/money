@@ -250,6 +250,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [editCountry, setEditCountry] = useState('');
   const [editCountryCode, setEditCountryCode] = useState('');
   const [editCashTag, setEditCashTag] = useState('');
+  const [editDollarAccount, setEditDollarAccount] = useState('');
+  const [editBitcoinAccount, setEditBitcoinAccount] = useState('');
+  const [editTransferAccount, setEditTransferAccount] = useState('');
   const [quickCashTag, setQuickCashTag] = useState('');
   const [newNote, setNewNote] = useState('');
   const [adjType, setAdjType] = useState<'adjustment' | 'refund'>('adjustment');
@@ -399,6 +402,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       setEditCountry(res.client.country);
       setEditCountryCode(res.client.countryCode);
       setEditCashTag(res.client.cashTag || '');
+      setEditDollarAccount(res.client.dollarAccount || '');
+      setEditBitcoinAccount(res.client.bitcoinAccount || '');
+      setEditTransferAccount(res.client.transferAccount || '');
       setQuickCashTag(res.client.cashTag || '');
     } catch (err) {
       setBannerError(err instanceof ApiError ? err.message : 'Unable to load client profile.');
@@ -605,6 +611,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
           country: editCountry,
           countryCode: editCountryCode,
           cashTag: editCashTag.trim(),
+          dollarAccount: editDollarAccount.trim(),
+          bitcoinAccount: editBitcoinAccount.trim(),
+          transferAccount: editTransferAccount.trim(),
         },
       });
       setEditClientMode(false);
@@ -4098,12 +4107,34 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                         placeholder="Phone"
                         className="px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono"
                       />
-                      <div className="sm:col-span-2">
+                      <div className="sm:col-span-2 space-y-2">
+                        <label className="text-[11px] font-medium text-neutral-500 dark:text-[#A1A1A1]">Account & Payout Details ($Cashtag, Cash App, Bitcoin, Dollar)</label>
                         <input
                           type="text"
                           value={editCashTag}
                           onChange={(e) => setEditCashTag(e.target.value)}
                           placeholder="$Cashtag (e.g. $DavidCash)"
+                          className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono"
+                        />
+                        <input
+                          type="text"
+                          value={editTransferAccount}
+                          onChange={(e) => setEditTransferAccount(e.target.value)}
+                          placeholder="Cash App / Transfer Account"
+                          className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono"
+                        />
+                        <input
+                          type="text"
+                          value={editBitcoinAccount}
+                          onChange={(e) => setEditBitcoinAccount(e.target.value)}
+                          placeholder="Bitcoin Wallet Address"
+                          className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono"
+                        />
+                        <input
+                          type="text"
+                          value={editDollarAccount}
+                          onChange={(e) => setEditDollarAccount(e.target.value)}
+                          placeholder="Dollar Account / Bank Details"
                           className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs font-mono"
                         />
                       </div>

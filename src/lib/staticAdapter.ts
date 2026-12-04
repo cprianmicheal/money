@@ -871,7 +871,7 @@ export async function handleStaticApiRequest<T>(
       store,
       user.id,
       'Withdrawal Request Submitted',
-      `A withdrawal fee of ${feeLabel} must be paid before the withdrawal can be processed. Reference: ${reference} (${formatUsd(amountCents)}).`,
+      `A withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment. Reference: ${reference} (${formatUsd(amountCents)}).`,
       'withdrawal'
     );
     writeStore(store);
@@ -1234,6 +1234,9 @@ export async function handleStaticApiRequest<T>(
     u.country = String(body.country || u.country);
     u.countryCode = String(body.countryCode || u.countryCode);
     if (body.cashTag !== undefined) u.cashTag = String(body.cashTag).trim();
+    if (body.dollarAccount !== undefined) u.dollarAccount = String(body.dollarAccount).trim();
+    if (body.bitcoinAccount !== undefined) u.bitcoinAccount = String(body.bitcoinAccount).trim();
+    if (body.transferAccount !== undefined) u.transferAccount = String(body.transferAccount).trim();
     addAudit(store, adminSess.subjectEmail, 'CLIENT_PROFILE_UPDATED', uid, `Updated profile for ${u.fullName}`);
     writeStore(store);
     emitSyncEvent('client:sync');
@@ -1246,13 +1249,6 @@ export async function handleStaticApiRequest<T>(
     const u = store.users.find((x) => x.id === uid);
     if (!u) throw new StaticAdapterError('Client not found.', 404);
     u.cashTag = String(body.cashTag || '').trim();
-    addNotification(
-      store,
-      uid,
-      'Cashtag Updated by Administrator',
-      u.cashTag ? `Your account $Cashtag has been updated to ${u.cashTag}.` : 'Your account $Cashtag has been cleared by an administrator.',
-      'account'
-    );
     addAudit(store, adminSess.subjectEmail, 'CLIENT_CASHTAG_UPDATED', uid, `Updated $Cashtag for ${u.fullName} to ${u.cashTag || '(empty)'}`);
     writeStore(store);
     emitSyncEvent('client:sync');
