@@ -1,6 +1,6 @@
 export type AccountStatus = 'active' | 'suspended';
 
-export type RequestStatus = 'pending' | 'processing' | 'approved' | 'successful' | 'on_hold' | 'rejected';
+export type RequestStatus = 'pending' | 'processing' | 'approved' | 'successful' | 'on_hold' | 'rejected' | 'declined';
 
 export type TransactionType = 'funds_loaded' | 'withdrawal' | 'adjustment' | 'refund';
 
@@ -128,6 +128,7 @@ export interface StatusBreakdown {
   successful: number;
   on_hold: number;
   rejected: number;
+  declined?: number;
 }
 
 export interface TransactionRecord {
@@ -239,4 +240,33 @@ export interface AdminOverviewStats {
   pendingWithdrawals: number;
   totalLoaded: number;
   totalWithdrawn: number;
+}
+
+export type ChatSenderRole = 'client' | 'ai' | 'admin' | 'system';
+
+export interface ChatMessageRecord {
+  id: number;
+  userId: number;
+  clientEmail?: string;
+  senderRole: ChatSenderRole;
+  senderName: string;
+  message: string;
+  escalated: boolean;
+  readByAdmin: boolean;
+  readByClient: boolean;
+  createdAt: string;
+}
+
+export interface ChatThreadSummary {
+  userId: number;
+  clientName: string;
+  clientCode: string;
+  clientEmail: string;
+  clientAvatarUrl?: string | null;
+  escalated: boolean;
+  escalationReason: string | null;
+  unreadCount: number;
+  lastMessage: string;
+  lastSenderRole: ChatSenderRole;
+  updatedAt: string;
 }

@@ -6,17 +6,21 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import { GoogleGenAI, Type } from '@google/genai';
 import {
   DATA_DIR,
   db,
   calculateUserBalances,
   createNotification,
+  getAdminChatThreads,
   getAdminChartSeries,
   getAdminNotesForUser,
   getAdminOverviewStats,
   getAdminStatusBreakdown,
   getAllClientsWithBalances,
   getClientById,
+  getClientChatMessages,
+  getClientChatThreadState,
   getDemoActivities,
   getPlatformFeeSettings,
   getRecentAdminLogs,
@@ -48,7 +52,7 @@ import {
   syncDatabaseToSupabase,
 } from './server/supabase.ts';
 import { evaluatePasswordStrength } from './src/shared/passwordPolicy.ts';
-import type { ClientUser, PayoutAccountType, RequestStatus } from './src/shared/types.ts';
+import type { ChatMessageRecord, ClientUser, PayoutAccountType, RequestStatus } from './src/shared/types.ts';
 
 import crypto from 'node:crypto';
 dotenv.config();
@@ -85,11 +89,49 @@ fs.mkdirSync(AVATARS_DIR, { recursive: true });
 const app = express();
 export { app };
 
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+const BLOCKED_PROBE_PATTERNS = [
+  /^\/\.env/i,
+  /^\/\.git/i,
+  /^\/\.svn/i,
+  /^\/\.hg/i,
+  /^\/\.aws/i,
+  /^\/\.ssh/i,
+  /^\/wp-admin/i,
+  /^\/wp-login/i,
+  /^\/wp-content/i,
+  /^\/wordpress/i,
+  /^\/xmlrpc\.php/i,
+  /^\/phpmyadmin/i,
+  /^\/pma/i,
+  /^\/adminer/i,
+  /^\/phpinfo/i,
+  /^\/server-status/i,
+  /^\/actuator/i,
+  /^\/swagger/i,
+  /^\/api-docs/i,
+  /^\/graphql/i,
+  /^\/cgi-bin/i,
+  /^\/boaform/i,
+  /^\/config\.(json|ya?ml|php|js)$/i,
+  /^\/package(-lock)?\.json$/i,
+  /^\/composer\.(json|lock)$/i,
+];
+
 app.use((req, res, next) => {
+  const rawPath = (req.path || req.url || '/').split('?')[0];
+  if (rawPath.includes('..') || BLOCKED_PROBE_PATTERNS.some((re) => re.test(rawPath))) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(403).type('text/plain').send('Access denied.');
+  }
+
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(self)');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
     res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
   }
@@ -100,9 +142,10 @@ app.use((req, res, next) => {
       const allowedOrigin = new URL(configuredAppUrl).origin;
       if (origin === allowedOrigin) {
         res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
         if (req.method === 'OPTIONS') {
           return res.status(204).end();
         }
@@ -165,12 +208,16 @@ app.use('/api', (req, res, next) => {
 interface AuthedClientRequest extends Request {
   clientUser?: ClientUser;
   sessionTokenHash?: string;
+  sessionToken?: string;
 }
 
 interface AuthedAdminRequest extends Request {
   adminUser?: { id: number | null; email: string; role: string };
   sessionTokenHash?: string;
 }
+
+const CLIENT_SESSION_HOURS = 15 * 24;
+const CLIENT_SESSION_COOKIE_NAME = 'cash_client_session';
 
 const authLimiter = createRateLimiter(5 * 60 * 1000, 25, 'auth');
 const mutationLimiter = createRateLimiter(60 * 1000, 45, 'mutation');
@@ -186,6 +233,59 @@ function extractBearerToken(req: Request): string | null {
   if (!header || !header.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
   return token.length > 0 ? token : null;
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const raw = req.headers.cookie;
+  if (!raw) return {};
+  const result: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.VERCEL || process.env.NETLIFY);
+}
+
+function setClientSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAge = CLIENT_SESSION_HOURS * 3600;
+  const parts = [
+    `${CLIENT_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAge}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearClientSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${CLIENT_SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 const revokedTokenHashes = new Set<string>();
@@ -208,9 +308,16 @@ function createSession(subjectType: 'client' | 'admin', subjectId: number, subje
 }
 
 async function requireClient(req: AuthedClientRequest, res: Response, next: NextFunction) {
-  const token = extractBearerToken(req);
+  const bearerToken = extractBearerToken(req);
+  const cookieToken = !bearerToken ? parseCookies(req)[CLIENT_SESSION_COOKIE_NAME] || null : null;
+  const token = bearerToken || cookieToken;
   if (!token) {
     return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (!bearerToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    if (req.headers['x-requested-with'] !== 'CASH-Web') {
+      return res.status(403).json({ error: 'Invalid request origin or missing security header.' });
+    }
   }
   const tokenHash = hashToken(token);
   if (revokedTokenHashes.has(tokenHash)) {
@@ -255,6 +362,7 @@ async function requireClient(req: AuthedClientRequest, res: Response, next: Next
 
   req.clientUser = user;
   req.sessionTokenHash = tokenHash;
+  req.sessionToken = token;
   return next();
 }
 
@@ -355,6 +463,9 @@ function getClientDashboardPayload(userId: number) {
       .all(userId) as Array<Record<string, unknown>>
   ).map(mapFeePaymentRow);
 
+  const chatMessages = getClientChatMessages(userId);
+  const chatState = getClientChatThreadState(userId);
+
   return {
     user,
     balances,
@@ -364,6 +475,8 @@ function getClientDashboardPayload(userId: number) {
     notifications,
     feeSettings,
     feePayments,
+    chatMessages,
+    chatState,
   };
 }
 
@@ -389,7 +502,59 @@ const registerSchema = z.object({
   password: z.string().min(1, 'Your password is weak. It must be at least 8 characters long.').max(128),
 });
 
-app.post('/api/auth/register', authLimiter, (req, res) => {
+const verifyRegistrationSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.').max(160),
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Please enter the 6-digit verification code sent to your email.'),
+});
+
+function completeVerifiedRegistration(params: {
+  fullName: string;
+  country: string;
+  countryCode: string;
+  fullPhone: string;
+  normalizedEmail: string;
+  passwordHash: string;
+  verificationId?: number;
+}) {
+  const now = new Date().toISOString();
+  const clientCode = `CL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+  db.exec('BEGIN IMMEDIATE');
+  if (params.verificationId) {
+    db.prepare(`UPDATE registration_verifications SET used = 1 WHERE id = ?`).run(params.verificationId);
+  }
+  const inserted = db
+    .prepare(
+      `INSERT INTO users (client_code, full_name, email, phone, country, country_code, password_hash, account_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
+       RETURNING id, client_code, full_name, email, phone, country, country_code, cash_tag, avatar_url, account_status, notify_email, notify_in_app, notify_security, dollar_account, bitcoin_account, transfer_account, preferred_payout_account, payout_choice_requested, payout_choice_prompt, payout_choice_updated_at, created_at`
+    )
+    .get(
+      clientCode,
+      params.fullName,
+      params.normalizedEmail,
+      params.fullPhone,
+      params.country,
+      params.countryCode,
+      params.passwordHash,
+      now
+    ) as Record<string, unknown>;
+
+  const user = mapUserRow(inserted);
+  createNotification(
+    user.id,
+    'Welcome to CASH',
+    `Your Cash loading account (${user.clientCode}) is active and verified for ${user.email}. Funds loaded by an administrator and Leo AI chat records are saved under your email.`,
+    'account'
+  );
+  db.exec('COMMIT');
+  return user;
+}
+
+app.post('/api/auth/register/request-code', authLimiter, async (req, res) => {
   const parsed = registerSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
@@ -421,32 +586,147 @@ app.post('/api/auth/register', authLimiter, (req, res) => {
   }
 
   const passwordHash = hashPassword(password);
-  const now = new Date().toISOString();
-  const clientCode = `CL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const code = generateNumericCode(6);
+  const codeHash = hashToken(code);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 60 * 1000).toISOString();
 
   try {
     db.exec('BEGIN IMMEDIATE');
-    const inserted = db
-      .prepare(
-        `INSERT INTO users (client_code, full_name, email, phone, country, country_code, password_hash, account_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
-         RETURNING id, client_code, full_name, email, phone, country, country_code, cash_tag, avatar_url, account_status, notify_email, notify_in_app, notify_security, dollar_account, bitcoin_account, transfer_account, preferred_payout_account, payout_choice_requested, payout_choice_prompt, payout_choice_updated_at, created_at`
-      )
-      .get(clientCode, fullName, normalizedEmail, fullPhone, country, countryCode, passwordHash, now) as Record<
-      string,
-      unknown
-    >;
-
-    const user = mapUserRow(inserted);
-    createNotification(
-      user.id,
-      'Welcome to CASH',
-      `Your Cash loading account (${user.clientCode}) is active. Funds loaded by an administrator and transaction records appear here anytime.`,
-      'account'
-    );
+    db.prepare(`UPDATE registration_verifications SET used = 1 WHERE LOWER(email) = ? AND used = 0`).run(normalizedEmail);
+    db.prepare(
+      `INSERT INTO registration_verifications (email, full_name, country, country_code, phone, password_hash, code_hash, expires_at, used, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+    ).run(normalizedEmail, fullName, country, countryCode, fullPhone, passwordHash, codeHash, expiresAt, now.toISOString());
     db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Registration verification create error:', err);
+    return res.status(500).json({ error: 'Unable to send verification code right now.' });
+  }
 
-    const token = createSession('client', user.id, user.email, 24);
+  const emailDelivered = await trySendRegistrationVerificationEmail(normalizedEmail, fullName, code);
+
+  return res.json({
+    ok: true,
+    email: normalizedEmail,
+    expiresAt,
+    expiresInSeconds: 60,
+    emailDelivered,
+    // Only expose instant preview code when external email delivery is not configured
+    previewCode: emailDelivered ? null : code,
+  });
+});
+
+app.post('/api/auth/register/verify', authLimiter, (req, res) => {
+  const parsed = verifyRegistrationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter the 6-digit verification code.' });
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase();
+  const row = db
+    .prepare(
+      `SELECT * FROM registration_verifications
+       WHERE LOWER(email) = ? AND used = 0
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(normalizedEmail) as Record<string, unknown> | undefined;
+
+  if (!row) {
+    return res.status(400).json({ error: 'No active verification code found. Please request a new code.' });
+  }
+
+  if (Date.now() > new Date(String(row.expires_at)).getTime()) {
+    db.prepare(`UPDATE registration_verifications SET used = 1 WHERE id = ?`).run(Number(row.id));
+    return res.status(400).json({ error: 'Verification code expired (1-minute limit). Click Resend Code to get a new one.' });
+  }
+
+  if (hashToken(parsed.data.code.trim()) !== String(row.code_hash)) {
+    return res.status(400).json({ error: 'Incorrect verification code. Please check your email and paste the exact 6-digit code.' });
+  }
+
+  const existingEmail = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(normalizedEmail);
+  if (existingEmail) {
+    return res.status(409).json({ error: 'An account with this email address already exists.' });
+  }
+
+  const fullPhone = String(row.phone);
+  const existingPhone = db.prepare(`SELECT id FROM users WHERE phone = ?`).get(fullPhone);
+  if (existingPhone) {
+    return res.status(409).json({ error: 'An account with this phone number already exists.' });
+  }
+
+  try {
+    const user = completeVerifiedRegistration({
+      fullName: String(row.full_name),
+      country: String(row.country),
+      countryCode: String(row.country_code),
+      fullPhone,
+      normalizedEmail,
+      passwordHash: String(row.password_hash),
+      verificationId: Number(row.id),
+    });
+
+    const token = createSession('client', user.id, user.email, CLIENT_SESSION_HOURS);
+    setClientSessionCookie(req, res, token);
+    notifyAdminSockets('admin:sync', { type: 'client:registered', userId: user.id });
+
+    return res.status(201).json({
+      token,
+      ...getClientDashboardPayload(user.id),
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Verified registration error:', err);
+    return res.status(500).json({ error: 'Unable to complete verified registration right now.' });
+  }
+});
+
+app.post('/api/auth/register', authLimiter, (req, res) => {
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!/^\d{6}$/.test(code) || !email) {
+    return res.status(400).json({ error: 'Email verification code is required before creating an account.' });
+  }
+  const row = db
+    .prepare(
+      `SELECT * FROM registration_verifications
+       WHERE LOWER(email) = ? AND used = 0
+       ORDER BY id DESC LIMIT 1`
+    )
+    .get(email) as Record<string, unknown> | undefined;
+
+  if (!row || Date.now() > new Date(String(row.expires_at)).getTime() || hashToken(code) !== String(row.code_hash)) {
+    return res.status(400).json({ error: 'Invalid or expired 1-minute verification code.' });
+  }
+
+  const existingEmail = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email);
+  if (existingEmail) {
+    return res.status(409).json({ error: 'An account with this email address already exists.' });
+  }
+
+  try {
+    const user = completeVerifiedRegistration({
+      fullName: String(row.full_name),
+      country: String(row.country),
+      countryCode: String(row.country_code),
+      fullPhone: String(row.phone),
+      normalizedEmail: email,
+      passwordHash: String(row.password_hash),
+      verificationId: Number(row.id),
+    });
+
+    const token = createSession('client', user.id, user.email, CLIENT_SESSION_HOURS);
+    setClientSessionCookie(req, res, token);
     notifyAdminSockets('admin:sync', { type: 'client:registered', userId: user.id });
 
     return res.status(201).json({
@@ -494,20 +774,34 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   }
 
   const user = mapUserRow(row);
-  const token = createSession('client', user.id, user.email, 24);
+  const token = createSession('client', user.id, user.email, CLIENT_SESSION_HOURS);
+  setClientSessionCookie(req, res, token);
   return res.json({
     token,
     ...getClientDashboardPayload(user.id),
   });
 });
 
+app.get('/api/auth/session', requireClient, (req: AuthedClientRequest, res) => {
+  const user = req.clientUser!;
+  if (user.accountStatus === 'suspended') {
+    clearClientSessionCookie(req, res);
+    return res.status(403).json({ error: 'Your account is currently suspended. Contact an administrator.' });
+  }
+  return res.json({
+    token: req.sessionToken!,
+    ...getClientDashboardPayload(user.id),
+  });
+});
+
 app.post('/api/auth/logout', (req: AuthedClientRequest, res) => {
-  const token = extractBearerToken(req);
+  const token = extractBearerToken(req) || parseCookies(req)[CLIENT_SESSION_COOKIE_NAME] || null;
   if (token) {
     const tokenHash = hashToken(token);
     revokedTokenHashes.add(tokenHash);
     db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
   }
+  clearClientSessionCookie(req, res);
   return res.json({ ok: true });
 });
 
@@ -707,10 +1001,101 @@ app.get('/api/client/dashboard', requireClient, (req: AuthedClientRequest, res) 
   return res.json(getClientDashboardPayload(userId));
 });
 
-app.post('/api/client/loading-requests', requireClient, requireActiveClient, (_req: AuthedClientRequest, res) => {
-  return res.status(403).json({
-    error: 'Only an administrator can load funds into client accounts.',
-  });
+const clientFundRequestSchema = z.object({
+  amount: z.number().finite().min(100, 'Minimum fund request amount is $100.').max(500000, 'Maximum fund request amount is $500,000.'),
+  targetAccount: z.enum(['dollar', 'bitcoin', 'transfer']).optional().default('dollar'),
+  description: z.string().trim().max(240).optional().default(''),
+});
+
+app.post('/api/client/loading-requests', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
+  const parsed = clientFundRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid fund request.' });
+  }
+
+  const user = req.clientUser!;
+  const amountCents = Math.round(parsed.data.amount * 100);
+  const targetAccount: PayoutAccountType = parsed.data.targetAccount;
+  const labelMap: Record<PayoutAccountType, string> = {
+    dollar: 'Dollar Account',
+    bitcoin: 'Bitcoin Account',
+    transfer: 'Cash App',
+  };
+  const accountLabel = labelMap[targetAccount];
+  const savedDest =
+    targetAccount === 'dollar'
+      ? user.dollarAccount
+      : targetAccount === 'bitcoin'
+        ? user.bitcoinAccount
+        : user.transferAccount || user.cashTag;
+
+  const reference = generateUniqueRef('LD');
+  const now = new Date().toISOString();
+  const formattedWhole = formatWholeOrCentsFee(amountCents);
+  const desc = parsed.data.description.trim() || `Client Fund Request (${formattedWhole}) · ${accountLabel}`;
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const lrRow = db
+      .prepare(
+        `INSERT INTO loading_requests (
+          user_id, amount, cash_tag, payment_reference, target_account, reference, status, description, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+        RETURNING *`
+      )
+      .get(
+        user.id,
+        amountCents,
+        user.cashTag || accountLabel,
+        savedDest || accountLabel,
+        targetAccount,
+        reference,
+        desc,
+        now,
+        now
+      ) as Record<string, unknown>;
+
+    db.prepare(
+      `INSERT INTO transactions (
+        user_id, transaction_type, channel, target_account, amount, status, reference, description, created_at, updated_at
+      ) VALUES (?, 'funds_loaded', 'Cash loading', ?, ?, 'pending', ?, ?, ?, ?)`
+    ).run(user.id, targetAccount, amountCents, reference, desc, now, now);
+
+    createNotification(
+      user.id,
+      `Fund Request Submitted — ${formattedWhole}`,
+      `Your request for ${formattedWhole} (${reference}) to ${accountLabel} has been submitted for administrator review.`,
+      'loading'
+    );
+
+    db.prepare(
+      `INSERT INTO admin_contact_inquiries (user_id, subject, message, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(
+      user.id,
+      `Fund Request (${reference}) · ${formattedWhole}`,
+      `${user.fullName} (${user.clientCode}) requested ${formattedWhole} for withdrawal into ${accountLabel}${savedDest ? ` (${savedDest})` : ''}.`,
+      now
+    );
+
+    db.exec('COMMIT');
+
+    notifyClientSocket(user.id, 'client:sync', { type: 'loading:created', reference });
+    notifyAdminSockets('admin:sync', { type: 'loading:created', userId: user.id, reference });
+
+    return res.status(201).json({
+      loadingRequest: mapLoadingRow(lrRow),
+      dashboard: getClientDashboardPayload(user.id),
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Client fund request error:', err);
+    return res.status(500).json({ error: 'Failed to submit fund request.' });
+  }
 });
 
 const withdrawalRequestSchema = z.object({
@@ -1256,6 +1641,266 @@ app.delete('/api/client/avatar', requireClient, requireActiveClient, (req: Authe
   return res.json(getClientDashboardPayload(userId));
 });
 
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function upsertChatThread(userId: number, escalated: boolean, escalationReason: string | null, clientEmail?: string) {
+  const now = new Date().toISOString();
+  const resolvedEmail =
+    clientEmail ||
+    String(
+      (db.prepare(`SELECT email FROM users WHERE id = ?`).get(userId) as { email?: string } | undefined)?.email || ''
+    );
+  const existing = db.prepare(`SELECT user_id FROM chat_threads WHERE user_id = ?`).get(userId);
+  if (existing) {
+    db.prepare(
+      `UPDATE chat_threads SET client_email = ?, escalated = ?, escalation_reason = ?, updated_at = ? WHERE user_id = ?`
+    ).run(resolvedEmail, escalated ? 1 : 0, escalationReason, now, userId);
+  } else {
+    db.prepare(
+      `INSERT INTO chat_threads (user_id, client_email, escalated, escalation_reason, updated_at) VALUES (?, ?, ?, ?, ?)`
+    ).run(userId, resolvedEmail, escalated ? 1 : 0, escalationReason, now);
+  }
+}
+
+app.get('/api/client/chat', requireClient, (req: AuthedClientRequest, res) => {
+  const userId = req.clientUser!.id;
+  db.prepare(`UPDATE chat_messages SET read_by_client = 1 WHERE user_id = ? AND read_by_client = 0`).run(userId);
+  return res.json({
+    messages: getClientChatMessages(userId),
+    threadState: getClientChatThreadState(userId),
+  });
+});
+
+const clientChatSchema = z.object({
+  message: z.string().trim().min(1, 'Please enter a message.').max(1200, 'Message is too long.'),
+});
+
+app.post('/api/client/chat', requireClient, requireActiveClient, mutationLimiter, async (req: AuthedClientRequest, res) => {
+  const parsed = clientChatSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid chat message.' });
+  }
+
+  const user = req.clientUser!;
+  const now = new Date().toISOString();
+  const threadStateBefore = getClientChatThreadState(user.id);
+
+  db.prepare(
+    `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
+     VALUES (?, ?, 'client', ?, ?, ?, 0, 1, ?)`
+  ).run(user.id, user.email, user.fullName, parsed.data.message, threadStateBefore.escalated ? 1 : 0, now);
+
+  if (threadStateBefore.escalated) {
+    upsertChatThread(user.id, true, threadStateBefore.escalationReason || 'Connected with human agent', user.email);
+    notifyAdminSockets('admin:sync', { type: 'chat:message', userId: user.id });
+    return res.json({
+      messages: getClientChatMessages(user.id),
+      threadState: getClientChatThreadState(user.id),
+      escalated: true,
+    });
+  }
+
+  const history = getClientChatMessages(user.id);
+  const clientMessageCount = history.filter((m) => m.senderRole === 'client').length;
+
+  if (clientMessageCount >= 6) {
+    const reason = 'Client conversation transferred to human agent for personalized assistance.';
+    const waitReply =
+      `I want to make sure you're completely taken care of, ${user.fullName.split(' ')[0]}. Please hold on for a moment while I connect you with a human agent — your full conversation record under ${user.email} has been sent to our administrator inbox and someone will reply shortly.`;
+    upsertChatThread(user.id, true, reason, user.email);
+    db.prepare(
+      `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
+       VALUES (?, ?, 'ai', 'Leo', ?, 1, 0, 1, ?)`
+    ).run(user.id, user.email, waitReply, new Date().toISOString());
+
+    notifyAdminSockets('admin:sync', { type: 'chat:escalated', userId: user.id });
+    return res.json({
+      messages: getClientChatMessages(user.id),
+      threadState: getClientChatThreadState(user.id),
+      escalated: true,
+    });
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      error: 'Leo AI is currently unavailable because GEMINI_API_KEY is not configured. Click "Connect to Human Agent" to reach an administrator directly.',
+      messages: getClientChatMessages(user.id),
+      threadState: getClientChatThreadState(user.id),
+    });
+  }
+
+  const balances = calculateUserBalances(user.id);
+  const feeSettings = getPlatformFeeSettings();
+  const feeLabel = formatWholeOrCentsFee(feeSettings.withdrawalFeeCents);
+  const recentLoads = (
+    db
+      .prepare(`SELECT reference, amount, status, created_at FROM loading_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 5`)
+      .all(user.id) as Array<{ reference: string; amount: number; status: string; created_at: string }>
+  ).map((r) => `${r.reference}: ${formatWholeOrCentsFee(r.amount)} (${r.status})`);
+  const recentWithdrawals = (
+    db
+      .prepare(`SELECT reference, amount, status, payout_method, created_at FROM withdrawal_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 5`)
+      .all(user.id) as Array<{ reference: string; amount: number; status: string; payout_method: string; created_at: string }>
+  ).map((r) => `${r.reference}: ${formatWholeOrCentsFee(r.amount)} via ${r.payout_method} (${r.status})`);
+
+  const transcript = history
+    .slice(-14)
+    .map((m) => `${m.senderRole.toUpperCase()} (${m.senderName}): ${m.message}`)
+    .join('\n');
+
+  try {
+    const aiResponse = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Saved record transcript for ${user.email}:\n${transcript}\n\nRespond warmly and attentively as Leo to the client's latest message.`,
+      config: {
+        systemInstruction: [
+          `You are Leo, a warm, empathetic, attentive human-like customer support advisor for the CASH platform.`,
+          `Connected client email & records: Email=${user.email}, Name=${user.fullName}, Code=${user.clientCode}, CashTag=${user.cashTag || 'Not set'}, AvailableBalance=${formatWholeOrCentsFee(balances.availableBalance)}, PendingBalance=${formatWholeOrCentsFee(balances.pendingBalance)}, TotalWithdrawn=${formatWholeOrCentsFee(balances.totalWithdrawn)}, RequiredWithdrawalFee=${feeLabel}.`,
+          `Recent Fund Requests: ${recentLoads.length > 0 ? recentLoads.join('; ') : 'None yet'}.`,
+          `Recent Withdrawals: ${recentWithdrawals.length > 0 ? recentWithdrawals.join('; ') : 'None yet'}.`,
+          `Behavioral & Sensitivity Rules:`,
+          `1. Speak naturally and thoughtfully like a real person named Leo ("I understand", "Let's check your record under ${user.email}", etc.). Never sound robotic.`,
+          `2. Always remember and reference the client's saved records connected to their email (${user.email}) — including their past questions in this thread, balances, fund requests, and withdrawals — and remind them their conversation records are saved under ${user.email}.`,
+          `3. When you answer a question or explain something, be attentive and check if the client is satisfied with your answer (for example: "Does that clear things up for you, or would you like me to clarify anything else?").`,
+          `4. Explain clearly when asked: Request Fund (right after Profile in the menu) lets them pick $2,000–$30,000 for admin review; a withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment.`,
+          `5. You CANNOT manually approve funds, edit balances, change Cashtags, verify gift cards, or lift account holds yourself.`,
+          `6. If the client indicates they are NOT satisfied with your answers, still feel stuck/frustrated, explicitly asks for a human/admin/live agent, or needs manual approval/payout review, set shouldEscalate=true and say warmly: "I hear you — please wait a moment while I connect you with a human agent who can review your record personally."`,
+          `7. If the client indicates they ARE satisfied ("yes", "satisfied", "that helps", "thank you"), acknowledge warmly, confirm all records are safely saved under ${user.email}, and set shouldEscalate=false.`,
+        ].join('\n'),
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            reply: { type: Type.STRING },
+            shouldEscalate: { type: Type.BOOLEAN },
+            escalationReason: { type: Type.STRING },
+          },
+          required: ['reply', 'shouldEscalate'],
+        },
+      },
+    });
+
+    const rawText = aiResponse.text || '';
+    const parsedJson = JSON.parse(rawText) as {
+      reply?: string;
+      shouldEscalate?: boolean;
+      escalationReason?: string;
+    };
+    const shouldEscalate = Boolean(parsedJson.shouldEscalate);
+    const replyText =
+      (parsedJson.reply && parsedJson.reply.trim()) ||
+      (shouldEscalate
+        ? 'I hear you — please wait a moment while I connect you with a human agent who has full access to your email records.'
+        : `I'm right here to help, ${user.fullName.split(' ')[0]}. Is there anything else in your ${user.email} record you'd like me to check?`);
+    const escalationReason = shouldEscalate
+      ? (parsedJson.escalationReason && parsedJson.escalationReason.trim()) || 'Escalated to human agent by Leo'
+      : null;
+
+    if (shouldEscalate) {
+      upsertChatThread(user.id, true, escalationReason, user.email);
+    } else {
+      upsertChatThread(user.id, false, null, user.email);
+    }
+
+    db.prepare(
+      `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
+       VALUES (?, ?, 'ai', 'Leo', ?, ?, ?, 1, ?)`
+    ).run(user.id, user.email, replyText, shouldEscalate ? 1 : 0, shouldEscalate ? 0 : 1, new Date().toISOString());
+
+    notifyAdminSockets('admin:sync', {
+      type: shouldEscalate ? 'chat:escalated' : 'chat:message',
+      userId: user.id,
+    });
+
+    return res.json({
+      messages: getClientChatMessages(user.id),
+      threadState: getClientChatThreadState(user.id),
+      escalated: shouldEscalate,
+    });
+  } catch (err) {
+    console.error('Gemini live chat error:', err);
+    return res.status(502).json({
+      error: 'Leo could not respond right now. Click "Connect to Human Agent" to reach an administrator directly.',
+      messages: getClientChatMessages(user.id),
+      threadState: getClientChatThreadState(user.id),
+    });
+  }
+});
+
+app.post('/api/client/chat/escalate', requireClient, requireActiveClient, mutationLimiter, (req: AuthedClientRequest, res) => {
+  const user = req.clientUser!;
+  const reason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 200)
+      : 'Client requested a human support agent';
+
+  upsertChatThread(user.id, true, reason, user.email);
+  db.prepare(
+    `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
+     VALUES (?, ?, 'system', 'Support Transfer', ?, 1, 0, 1, ?)`
+  ).run(
+    user.id,
+    user.email,
+    `Please wait while Leo connects you with a human agent. Your record under ${user.email} has been sent to our administrator inbox and a reply will arrive here shortly.`,
+    new Date().toISOString()
+  );
+
+  notifyAdminSockets('admin:sync', { type: 'chat:escalated', userId: user.id });
+  return res.json({
+    messages: getClientChatMessages(user.id),
+    threadState: getClientChatThreadState(user.id),
+    escalated: true,
+  });
+});
+
+app.post('/api/client/chat/email-record', requireClient, requireActiveClient, mutationLimiter, async (req: AuthedClientRequest, res) => {
+  const user = req.clientUser!;
+  const messages = getClientChatMessages(user.id);
+  const balances = calculateUserBalances(user.id);
+  const summaryBody = [
+    `Client: ${user.fullName} (${user.clientCode})`,
+    `Email Record: ${user.email}`,
+    `Available Balance: ${formatWholeOrCentsFee(balances.availableBalance)} | Pending: ${formatWholeOrCentsFee(balances.pendingBalance)} | Withdrawn: ${formatWholeOrCentsFee(balances.totalWithdrawn)}`,
+    `Messages Logged: ${messages.length}`,
+  ].join('\n');
+
+  const emailDelivered = await trySendChatRecordEmail({
+    toEmail: user.email,
+    clientName: user.fullName,
+    clientCode: user.clientCode,
+    availableBalanceFormatted: formatWholeOrCentsFee(balances.availableBalance),
+    messages: messages.slice(-20),
+  });
+
+  createNotification(
+    user.id,
+    `Leo Chat Record Saved to ${user.email}`,
+    `${messages.length} conversation record(s) and account summary are linked and saved to your registered email (${user.email}).`,
+    'chat'
+  );
+  notifyClientSocket(user.id, 'client:sync', { type: 'chat:record_saved' });
+
+  return res.json({
+    ok: true,
+    email: user.email,
+    emailDelivered,
+    messageCount: messages.length,
+    summary: summaryBody,
+  });
+});
+
 app.get('/api/public/demo-activities', (_req, res) => {
   res.json({ activities: getDemoActivities(true) });
 });
@@ -1576,6 +2221,8 @@ app.get('/api/admin/bootstrap', requireAdmin, (_req, res) => {
       .all() as Array<Record<string, unknown>>
   ).map(mapContactInquiryRow);
 
+  const chatThreads = getAdminChatThreads();
+
   return res.json({
     overview,
     clients,
@@ -1589,6 +2236,7 @@ app.get('/api/admin/bootstrap', requireAdmin, (_req, res) => {
     feeSettings,
     feePayments,
     inquiries,
+    chatThreads,
   });
 });
 
@@ -1858,15 +2506,14 @@ app.post('/api/admin/clients/:id/adjustment', requireAdmin, mutationLimiter, (re
      VALUES (?, ?, 'Cash loading', ?, 'successful', ?, ?, ?, ?)`
   ).run(userId, parsed.data.transactionType, amountCents, reference, parsed.data.description, now, now);
 
-  const formattedDollars = (Math.abs(amountCents) / 100).toLocaleString('en-US', {
-    style: 'currency',
-    currency: 'USD',
-  });
+  const formattedDollars = formatWholeOrCentsFee(Math.abs(amountCents));
   const label = parsed.data.transactionType === 'refund' ? 'Refund Issued' : 'Balance Adjustment';
   createNotification(
     userId,
     label,
-    `${label} of ${amountCents < 0 ? '-' : '+'}${formattedDollars} (${reference}): ${parsed.data.description}`,
+    amountCents < 0
+      ? `${label} of -${formattedDollars} (${reference}): ${parsed.data.description}`
+      : `${formattedDollars} has been credited to your account balance. Ref: ${reference}.`,
     'transaction'
   );
 
@@ -1874,7 +2521,7 @@ app.post('/api/admin/clients/:id/adjustment', requireAdmin, mutationLimiter, (re
     createNotification(
       userId,
       `Cash App Credit Sent to ${client.email}`,
-      `Email receipt dispatched to ${client.email} with Cash App badge for +${formattedDollars} (${reference}).`,
+      `${formattedDollars} has been credited to your account balance. Email receipt dispatched to ${client.email} (${reference}).`,
       'loading_email'
     );
   }
@@ -1897,10 +2544,7 @@ app.post('/api/admin/clients/:id/adjustment', requireAdmin, mutationLimiter, (re
       accountLabel: 'Account Balance',
       destination: client.clientCode,
       reference,
-      availableBalanceFormatted: (updatedBal / 100).toLocaleString('en-US', {
-        style: 'currency',
-        currency: 'USD',
-      }),
+      availableBalanceFormatted: formatWholeOrCentsFee(updatedBal),
     });
   }
 
@@ -1993,10 +2637,7 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
   const accountLabel = labelMap[targetAccount];
   const reference = generateUniqueRef('LD');
   const now = new Date().toISOString();
-  const formattedDollars = (amountCents / 100).toLocaleString('en-US', {
-    style: 'currency',
-    currency: 'USD',
-  });
+  const formattedDollars = formatWholeOrCentsFee(amountCents);
 
   try {
     db.exec('BEGIN IMMEDIATE');
@@ -2062,15 +2703,15 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
     } else if (loadStatus === 'approved') {
       createNotification(
         userId,
-        `Cash Loading Approval Recorded — ${formattedDollars}`,
-        `${formattedDollars} (${reference}) to your ${accountLabel} (${resolvedDest}) via Cash loading is marked Approval and awaiting final credit.`,
+        `Fund Request Approved — ${formattedDollars}`,
+        `${formattedDollars} (${reference}) to your ${accountLabel} (${resolvedDest}) has been accepted and approved, awaiting final credit.`,
         'loading'
       );
     } else {
       createNotification(
         userId,
-        `Cash Deposit Credited · Confirmation Sent to ${client.email}`,
-        `${formattedDollars} (${reference}) has been credited to your ${accountLabel} (${resolvedDest}) via Cash loading. Email confirmation sent to ${client.email}.`,
+        `${formattedDollars} Credited to Your Balance`,
+        `${formattedDollars} has been credited to your account balance (${accountLabel} · ${resolvedDest} · Ref ${reference}). Email confirmation sent to ${client.email}.`,
         'loading_email'
       );
     }
@@ -2094,10 +2735,7 @@ app.post('/api/admin/clients/:id/load-account', requireAdmin, mutationLimiter, a
             accountLabel,
             destination: resolvedDest,
             reference,
-            availableBalanceFormatted: (balances.availableBalance / 100).toLocaleString('en-US', {
-              style: 'currency',
-              currency: 'USD',
-            }),
+            availableBalanceFormatted: formatWholeOrCentsFee(balances.availableBalance),
           })
         : false;
 
@@ -2139,8 +2777,9 @@ app.get('/api/admin/loading-requests', requireAdmin, (_req, res) => {
 });
 
 const statusChangeSchema = z.object({
-  status: z.enum(['pending', 'processing', 'approved', 'successful', 'on_hold', 'rejected']),
+  status: z.enum(['pending', 'processing', 'approved', 'successful', 'on_hold', 'rejected', 'declined']),
   reason: z.string().trim().max(300).optional().default(''),
+  approvedAmount: z.number().finite().min(1).max(500000).optional(),
 });
 
 function formatStatusLabel(status: RequestStatus): string {
@@ -2150,13 +2789,15 @@ function formatStatusLabel(status: RequestStatus): string {
     case 'processing':
       return 'Processing';
     case 'approved':
-      return 'Approval';
+      return 'Approved';
     case 'successful':
       return 'Credited';
     case 'on_hold':
       return 'On Hold';
     case 'rejected':
-      return 'Failed';
+      return 'Rejected';
+    case 'declined':
+      return 'Declined';
   }
 }
 
@@ -2182,7 +2823,7 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
 
   const nextStatus = parsed.data.status;
   const reason = parsed.data.reason.trim();
-  if ((nextStatus === 'on_hold' || nextStatus === 'rejected') && !reason) {
+  if ((nextStatus === 'on_hold' || nextStatus === 'rejected' || nextStatus === 'declined') && !reason) {
     return res.status(400).json({
       error: `Please provide a clear reason when marking a request as ${formatStatusLabel(nextStatus)}.`,
     });
@@ -2193,43 +2834,47 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
   const reference = String(existing.reference);
   const clientEmail = String(existing.client_email || '');
   const clientName = String(existing.client_name || 'Client');
-  const amountDollars = (Number(existing.amount) / 100).toLocaleString('en-US', {
-    style: 'currency',
-    currency: 'USD',
-  });
+  const nextAmountCents =
+    parsed.data.approvedAmount !== undefined && (nextStatus === 'approved' || nextStatus === 'successful')
+      ? Math.round(parsed.data.approvedAmount * 100)
+      : Number(existing.amount);
+  const amountDollars = formatWholeOrCentsFee(nextAmountCents);
 
   db.exec('BEGIN IMMEDIATE');
   db.prepare(
     `UPDATE loading_requests
-     SET status = ?, hold_reason = ?, reviewed_by = ?, updated_at = ?
+     SET status = ?, amount = ?, hold_reason = ?, reviewed_by = ?, updated_at = ?
      WHERE id = ?`
-  ).run(nextStatus, reason || null, req.adminUser!.email, now, reqId);
+  ).run(nextStatus, nextAmountCents, reason || null, req.adminUser!.email, now, reqId);
 
   db.prepare(
     `UPDATE transactions
-     SET status = ?, hold_reason = ?, updated_at = ?
+     SET status = ?, amount = ?, hold_reason = ?, updated_at = ?
      WHERE reference = ?`
-  ).run(nextStatus, reason || null, now, reference);
+  ).run(nextStatus, nextAmountCents, reason || null, now, reference);
 
-  let notifTitle = `Loading Request ${formatStatusLabel(nextStatus)}`;
-  let notifMessage = `Your loading request ${reference} (${amountDollars}) is now ${formatStatusLabel(nextStatus)}.`;
+  let notifTitle = `Fund Request ${formatStatusLabel(nextStatus)}`;
+  let notifMessage = `Your fund request ${reference} (${amountDollars}) is now ${formatStatusLabel(nextStatus)}.`;
   let notifCat = 'loading';
   if (nextStatus === 'successful') {
-    notifTitle = `Cash Deposit Credited · Confirmation Sent to ${clientEmail}`;
-    notifMessage = `Your funds ${reference} for ${amountDollars} have been verified and credited via Cash loading. Email confirmation sent to ${clientEmail}.`;
+    notifTitle = `${amountDollars} Credited to Your Balance`;
+    notifMessage = `${amountDollars} has been credited to your account balance (Ref: ${reference}). Email confirmation sent to ${clientEmail}.`;
     notifCat = 'loading_email';
   } else if (nextStatus === 'approved') {
-    notifTitle = 'Loading Request Approval Recorded';
-    notifMessage = `Your loading request ${reference} for ${amountDollars} has received Approval and is queued for crediting.`;
+    notifTitle = `Fund Request Accepted & Approved — ${amountDollars}`;
+    notifMessage = `Your fund request ${reference} for ${amountDollars} has been accepted and approved by the administrator and is ready for crediting.`;
   } else if (nextStatus === 'processing') {
-    notifTitle = 'Loading Request Processing';
-    notifMessage = `Your loading request ${reference} for ${amountDollars} is currently processing.`;
+    notifTitle = 'Fund Request Processing';
+    notifMessage = `Your fund request ${reference} for ${amountDollars} is currently processing.`;
   } else if (nextStatus === 'on_hold') {
-    notifTitle = 'Loading Request On Hold';
-    notifMessage = `Your loading request ${reference} (${amountDollars}) was placed on hold. Reason: ${reason}`;
+    notifTitle = 'Fund Request On Hold';
+    notifMessage = `Your fund request ${reference} (${amountDollars}) was placed on hold. Reason: ${reason}`;
+  } else if (nextStatus === 'declined') {
+    notifTitle = 'Fund Request Declined';
+    notifMessage = `Your fund request ${reference} (${amountDollars}) was declined by the administrator. Reason: ${reason}`;
   } else if (nextStatus === 'rejected') {
-    notifTitle = 'Loading Request Failed';
-    notifMessage = `Your loading request ${reference} (${amountDollars}) failed. Reason: ${reason}`;
+    notifTitle = 'Fund Request Rejected';
+    notifMessage = `Your fund request ${reference} (${amountDollars}) was rejected. Reason: ${reason}`;
   }
 
   createNotification(userId, notifTitle, notifMessage, notifCat);
@@ -2238,7 +2883,7 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
     req.adminUser!.email,
     `LOADING_${nextStatus.toUpperCase()}`,
     userId,
-    `Set loading request ${reference} (${amountDollars}) for ${clientName} to ${nextStatus}${
+    `Set fund request ${reference} (${amountDollars}) for ${clientName} to ${nextStatus}${
       reason ? ` — Reason: ${reason}` : ''
     }`
   );
@@ -2261,10 +2906,7 @@ app.post('/api/admin/loading-requests/:id/status', requireAdmin, mutationLimiter
       accountLabel: acctLabel,
       destination: String(existing.cash_tag || existing.payment_reference || acctLabel),
       reference,
-      availableBalanceFormatted: (balances.availableBalance / 100).toLocaleString('en-US', {
-        style: 'currency',
-        currency: 'USD',
-      }),
+      availableBalanceFormatted: formatWholeOrCentsFee(balances.availableBalance),
     });
   }
 
@@ -2313,7 +2955,7 @@ app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimi
 
   const nextStatus = parsed.data.status;
   const reason = parsed.data.reason.trim();
-  if ((nextStatus === 'on_hold' || nextStatus === 'rejected') && !reason) {
+  if ((nextStatus === 'on_hold' || nextStatus === 'rejected' || nextStatus === 'declined') && !reason) {
     return res.status(400).json({
       error: `Please provide a clear explanation when marking a withdrawal as ${formatStatusLabel(nextStatus)}.`,
     });
@@ -2322,10 +2964,7 @@ app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimi
   const now = new Date().toISOString();
   const userId = Number(existing.user_id);
   const reference = String(existing.reference);
-  const amountDollars = (Number(existing.amount) / 100).toLocaleString('en-US', {
-    style: 'currency',
-    currency: 'USD',
-  });
+  const amountDollars = formatWholeOrCentsFee(Number(existing.amount));
 
   db.exec('BEGIN IMMEDIATE');
   db.prepare(
@@ -2343,20 +2982,23 @@ app.post('/api/admin/withdrawal-requests/:id/status', requireAdmin, mutationLimi
   let notifTitle = `Withdrawal ${formatStatusLabel(nextStatus)}`;
   let notifMessage = `Your withdrawal request ${reference} (${amountDollars}) is now ${formatStatusLabel(nextStatus)}.`;
   if (nextStatus === 'successful') {
-    notifTitle = 'Withdrawal Credited';
+    notifTitle = `${amountDollars} Payout Credited`;
     notifMessage = `Your payout of ${amountDollars} (${reference}) via ${String(existing.payout_method)} has been credited and verified.`;
   } else if (nextStatus === 'approved') {
-    notifTitle = 'Withdrawal Approval Recorded';
-    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) has received Approval and is awaiting final release.`;
+    notifTitle = 'Withdrawal Approved';
+    notifMessage = `Your withdrawal request ${reference} (${amountDollars}) has been approved and is awaiting final release.`;
   } else if (nextStatus === 'processing') {
     notifTitle = 'Withdrawal Processing';
     notifMessage = `Your withdrawal request ${reference} (${amountDollars}) is currently being processed.`;
   } else if (nextStatus === 'on_hold') {
     notifTitle = 'Withdrawal Placed On Hold';
     notifMessage = `Your withdrawal ${reference} (${amountDollars}) has been placed on hold. Explanation: ${reason}`;
+  } else if (nextStatus === 'declined') {
+    notifTitle = 'Withdrawal Declined';
+    notifMessage = `Your withdrawal ${reference} (${amountDollars}) was declined and reserved funds were returned to your available balance. Reason: ${reason}`;
   } else if (nextStatus === 'rejected') {
-    notifTitle = 'Withdrawal Failed';
-    notifMessage = `Your withdrawal ${reference} (${amountDollars}) failed and reserved funds were returned to your available balance. Reason: ${reason}`;
+    notifTitle = 'Withdrawal Rejected';
+    notifMessage = `Your withdrawal ${reference} (${amountDollars}) was rejected and reserved funds were returned to your available balance. Reason: ${reason}`;
   }
 
   createNotification(userId, notifTitle, notifMessage, 'withdrawal');
@@ -2631,17 +3273,17 @@ async function trySendCashAppLoadEmail(params: {
             </div>
           </div>
           <p style="font-size:14px;color:#e5e5e5;margin:0 0 12px;">Hello ${safeName},</p>
-          <p style="font-size:14px;color:#a1a1a1;line-height:1.6;margin:0 0 20px;">
-            Funds have been loaded directly to your account via <strong style="color:#ffffff;">Cash loading</strong>.
+          <p style="font-size:14px;color:#00D632;font-weight:700;line-height:1.6;margin:0 0 20px;">
+            ${safeAmount} has been credited to your account balance.
           </p>
           <div style="background:#171717;border:1px solid #262626;border-radius:14px;padding:18px;margin-bottom:20px;">
-            <div style="font-size:12px;color:#a1a1a1;margin-bottom:4px;">Amount Loaded</div>
+            <div style="font-size:12px;color:#a1a1a1;margin-bottom:4px;">Credited Amount</div>
             <div style="font-size:28px;font-weight:800;color:#00D632;margin-bottom:14px;">${safeAmount}</div>
             <table style="width:100%;border-collapse:collapse;font-size:13px;">
               <tr><td style="padding:5px 0;color:#a1a1a1;">Receiving Account</td><td style="padding:5px 0;color:#ffffff;text-align:right;font-weight:600;">${safeAccount}</td></tr>
               <tr><td style="padding:5px 0;color:#a1a1a1;">Destination</td><td style="padding:5px 0;color:#ffffff;text-align:right;font-family:monospace;">${safeDest}</td></tr>
               <tr><td style="padding:5px 0;color:#a1a1a1;">Reference</td><td style="padding:5px 0;color:#ffffff;text-align:right;font-family:monospace;">${safeRef}</td></tr>
-              <tr><td style="padding:5px 0;color:#a1a1a1;">Available Balance</td><td style="padding:5px 0;color:#00D632;text-align:right;font-weight:700;">${safeAvail}</td></tr>
+              <tr><td style="padding:5px 0;color:#a1a1a1;">Account Balance</td><td style="padding:5px 0;color:#00D632;text-align:right;font-weight:700;">${safeAvail}</td></tr>
             </table>
           </div>
           <p style="font-size:12px;color:#737373;margin:0;">
@@ -2659,9 +3301,9 @@ async function trySendCashAppLoadEmail(params: {
       body: JSON.stringify({
         from: fromEmail,
         to: [params.toEmail],
-        subject: `Cash loading: ${params.amountFormatted} Loaded to Your ${params.accountLabel}`,
+        subject: `Cash App Credit: ${params.amountFormatted} has been credited to your account balance`,
         html,
-        text: `Hello ${params.clientName},\n\n${params.amountFormatted} (${params.reference}) has been loaded to your ${params.accountLabel} (${params.destination}) via Cash loading.\nAvailable Balance: ${params.availableBalanceFormatted}\n`,
+        text: `Hello ${params.clientName},\n\n${params.amountFormatted} has been credited to your account balance (${params.accountLabel} · ${params.destination} · Ref ${params.reference}).\nAccount Balance: ${params.availableBalanceFormatted}\n`,
       }),
     });
     return resp.ok;
@@ -2686,6 +3328,118 @@ async function trySendRecoveryEmail(toEmail: string, clientName: string, code: s
         to: [toEmail],
         subject: 'CASH Account Password Recovery Code',
         text: `Hello ${clientName},\n\nYour 6-digit CASH password recovery verification code is: ${code}\n\nEnter this code in the Recovery tab on CASH to reset your password. This code expires in 30 minutes.\n`,
+      }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function trySendRegistrationVerificationEmail(
+  toEmail: string,
+  clientName: string,
+  code: string
+): Promise<boolean> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const fromEmail = process.env.EMAIL_FROM?.trim();
+  if (!apiKey || !fromEmail) return false;
+  try {
+    const safeName = escapeHtml(clientName);
+    const safeEmail = escapeHtml(toEmail);
+    const safeCode = escapeHtml(code);
+    const html = `
+      <div style="background:#0a0a0a;padding:32px 16px;font-family:Inter,Arial,sans-serif;color:#ffffff;">
+        <div style="max-width:500px;margin:0 auto;background:#111111;border:1px solid #222222;border-radius:18px;padding:28px;">
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px;">
+            <div style="width:44px;height:44px;border-radius:12px;background:#00D632;color:#000000;font-size:24px;font-weight:800;line-height:44px;text-align:center;display:inline-block;">$</div>
+            <div style="display:inline-block;vertical-align:middle;">
+              <div style="font-size:16px;font-weight:800;letter-spacing:-0.02em;color:#ffffff;">CASH · Cash loading</div>
+              <div style="font-size:12px;color:#00D632;font-weight:600;">Account Email Verification</div>
+            </div>
+          </div>
+          <p style="font-size:14px;color:#e5e5e5;margin:0 0 12px;">Hello ${safeName},</p>
+          <p style="font-size:13px;color:#cccccc;line-height:1.6;margin:0 0 18px;">
+            Paste this 6-digit verification code into the CASH sign-up verification field for <strong style="color:#ffffff;">${safeEmail}</strong> to open your account:
+          </p>
+          <div style="background:#171717;border:1px solid #00D632;border-radius:14px;padding:18px;text-align:center;margin-bottom:18px;">
+            <div style="font-size:32px;font-weight:800;letter-spacing:8px;font-family:monospace;color:#00D632;">${safeCode}</div>
+            <div style="font-size:11px;color:#f5b942;margin-top:8px;font-weight:600;">Expires in 1 minute (60 seconds)</div>
+          </div>
+          <p style="font-size:12px;color:#737373;margin:0;">
+            If you did not request to open a CASH account, you can safely ignore this email.
+          </p>
+        </div>
+      </div>
+    `;
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [toEmail],
+        subject: `Cash App Verification Code: ${code} (Expires in 1 minute)`,
+        html,
+        text: `Hello ${clientName},\n\nPaste this 6-digit CASH verification code to complete creating your account (${toEmail}): ${code}\n\nThis code expires in 1 minute.\n`,
+      }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function trySendChatRecordEmail(params: {
+  toEmail: string;
+  clientName: string;
+  clientCode: string;
+  availableBalanceFormatted: string;
+  messages: ChatMessageRecord[];
+}): Promise<boolean> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const fromEmail = process.env.EMAIL_FROM?.trim();
+  if (!apiKey || !fromEmail) return false;
+  try {
+    const safeName = escapeHtml(params.clientName);
+    const safeEmail = escapeHtml(params.toEmail);
+    const safeCode = escapeHtml(params.clientCode);
+    const safeAvail = escapeHtml(params.availableBalanceFormatted);
+    const rowsHtml = params.messages
+      .map(
+        (m) =>
+          `<div style="padding:10px 12px;border-bottom:1px solid #222222;"><div style="font-size:11px;color:#00D632;font-weight:700;">${escapeHtml(m.senderName)} · ${escapeHtml(m.createdAt)}</div><div style="font-size:13px;color:#e5e5e5;margin-top:4px;">${escapeHtml(m.message)}</div></div>`
+      )
+      .join('');
+    const html = `
+      <div style="background:#0a0a0a;padding:32px 16px;font-family:Inter,Arial,sans-serif;color:#ffffff;">
+        <div style="max-width:560px;margin:0 auto;background:#111111;border:1px solid #222222;border-radius:18px;padding:28px;">
+          <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px;">
+            <div style="width:44px;height:44px;border-radius:12px;background:#00D632;color:#000000;font-size:24px;font-weight:800;line-height:44px;text-align:center;display:inline-block;">$</div>
+            <div style="display:inline-block;vertical-align:middle;">
+              <div style="font-size:16px;font-weight:800;color:#ffffff;">CASH · Leo Support Record</div>
+              <div style="font-size:12px;color:#00D632;font-weight:600;">Connected to ${safeEmail}</div>
+            </div>
+          </div>
+          <p style="font-size:13px;color:#e5e5e5;margin:0 0 14px;">Hello ${safeName} (${safeCode}), here is your saved Leo support record. Available Balance: <strong style="color:#00D632;">${safeAvail}</strong>.</p>
+          <div style="background:#171717;border:1px solid #262626;border-radius:12px;overflow:hidden;">${rowsHtml}</div>
+        </div>
+      </div>
+    `;
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [params.toEmail],
+        subject: `CASH Support Record with Leo (${params.clientCode})`,
+        html,
+        text: `Hello ${params.clientName},\n\nYour Leo live chat records are saved under ${params.toEmail} (Available Balance: ${params.availableBalanceFormatted}).\n\n` + params.messages.map((m) => `[${m.senderName}] ${m.message}`).join('\n'),
       }),
     });
     return resp.ok;
@@ -3082,6 +3836,79 @@ app.get('/api/admin/contact-inquiries', requireAdmin, (_req, res) => {
     .all() as Array<Record<string, unknown>>;
 
   return res.json({ inquiries: rows.map(mapContactInquiryRow) });
+});
+
+app.get('/api/admin/chats', requireAdmin, (_req, res) => {
+  return res.json({ threads: getAdminChatThreads() });
+});
+
+app.get('/api/admin/chats/:userId', requireAdmin, (req, res) => {
+  const userId = Number(req.params.userId);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ error: 'Invalid client ID.' });
+  }
+  const client = getClientById(userId);
+  if (!client) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+  db.prepare(`UPDATE chat_messages SET read_by_admin = 1 WHERE user_id = ? AND read_by_admin = 0`).run(userId);
+  return res.json({
+    client,
+    messages: getClientChatMessages(userId),
+    threadState: getClientChatThreadState(userId),
+    threads: getAdminChatThreads(),
+  });
+});
+
+const adminChatReplySchema = z.object({
+  message: z.string().trim().min(1, 'Reply message cannot be empty.').max(1500),
+});
+
+app.post('/api/admin/chats/:userId/reply', requireAdmin, mutationLimiter, (req: AuthedAdminRequest, res) => {
+  const userId = Number(req.params.userId);
+  const parsed = adminChatReplySchema.safeParse(req.body);
+  if (!Number.isInteger(userId) || userId <= 0 || !parsed.success) {
+    return res.status(400).json({ error: parsed.error?.issues[0]?.message || 'Invalid reply payload.' });
+  }
+  const client = getClientById(userId);
+  if (!client) {
+    return res.status(404).json({ error: 'Client not found.' });
+  }
+
+  const now = new Date().toISOString();
+  const agentName = req.adminUser!.email && req.adminUser!.email !== 'Administrator' ? `${req.adminUser!.email} (Agent)` : 'Human Support Agent';
+
+  db.exec('BEGIN IMMEDIATE');
+  db.prepare(`UPDATE chat_messages SET read_by_admin = 1 WHERE user_id = ?`).run(userId);
+  upsertChatThread(userId, true, 'Connected with Human Support Agent', client.email);
+  db.prepare(
+    `INSERT INTO chat_messages (user_id, client_email, sender_role, sender_name, message, escalated, read_by_admin, read_by_client, created_at)
+     VALUES (?, ?, 'admin', ?, ?, 1, 1, 0, ?)`
+  ).run(userId, client.email, agentName, parsed.data.message, now);
+
+  createNotification(
+    userId,
+    'Human Support Agent Replied',
+    `${agentName}: ${parsed.data.message.slice(0, 180)}`,
+    'chat'
+  );
+  recordAdminAction(
+    req.adminUser!.id,
+    req.adminUser!.email,
+    'ADMIN_CHAT_REPLY',
+    userId,
+    `Replied to ${client.fullName} (${client.clientCode}) in Live Chat`
+  );
+  db.exec('COMMIT');
+
+  notifyClientSocket(userId, 'client:sync', { type: 'chat:reply' });
+  notifyAdminSockets('admin:sync', { type: 'chat:replied', userId });
+
+  return res.status(201).json({
+    messages: getClientChatMessages(userId),
+    threadState: getClientChatThreadState(userId),
+    threads: getAdminChatThreads(),
+  });
 });
 
 // ---------- VITE / STATIC SERVING ----------

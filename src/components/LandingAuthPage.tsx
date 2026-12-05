@@ -4,12 +4,14 @@ import {
   Check,
   CheckCircle2,
   ClipboardPaste,
+  Clock,
   Copy,
   DollarSign,
   Eye,
   EyeOff,
   Loader2,
   Lock,
+  Mail,
   Moon,
   RefreshCw,
   Sun,
@@ -23,11 +25,14 @@ import { CountrySelect } from './CountrySelect';
 import { DemoActivityPopup } from './DemoActivityPopup';
 import { HomepageSpreadingMoneyLayer, LiveCountingMoneyStrip } from './HomepageMoneyMotion';
 import type {
+  ChatMessageRecord,
   ClientUser,
   LoadingRequestRecord,
   NotificationRecord,
+  PlatformFeeSettings,
   TransactionRecord,
   UserBalances,
+  WithdrawalFeePaymentRecord,
   WithdrawalRequestRecord,
 } from '../shared/types';
 
@@ -39,6 +44,10 @@ export interface ClientAuthPayload {
   loadingRequests: LoadingRequestRecord[];
   withdrawalRequests: WithdrawalRequestRecord[];
   notifications: NotificationRecord[];
+  feeSettings?: PlatformFeeSettings;
+  feePayments?: WithdrawalFeePaymentRecord[];
+  chatMessages?: ChatMessageRecord[];
+  chatState?: { escalated: boolean; escalationReason: string | null };
 }
 
 interface LandingAuthPageProps {
@@ -67,6 +76,14 @@ export function LandingAuthPage({
   const [signupLoading, setSignupLoading] = useState(false);
   const [signupError, setSignupError] = useState<string | null>(null);
   const [signupSuccess, setSignupSuccess] = useState<string | null>(null);
+  const [signupStage, setSignupStage] = useState<'form' | 'verify'>('form');
+  const [verificationEmail, setVerificationEmail] = useState('');
+  const [verificationCodeInput, setVerificationCodeInput] = useState('');
+  const [verificationExpiresAt, setVerificationExpiresAt] = useState<number | null>(null);
+  const [secondsRemaining, setSecondsRemaining] = useState(0);
+  const [verificationEmailDelivered, setVerificationEmailDelivered] = useState(false);
+  const [verificationPreviewCode, setVerificationPreviewCode] = useState<string | null>(null);
+  const [copiedSignupCode, setCopiedSignupCode] = useState(false);
 
   // Sign In state
   const [signinEmail, setSigninEmail] = useState('');
@@ -111,8 +128,20 @@ export function LandingAuthPage({
     [recoveryNewPass, recoveryEmail]
   );
 
-  const handleSignUp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (activeTab !== 'signup' || signupStage !== 'verify' || !verificationExpiresAt) {
+      return;
+    }
+    const updateRemaining = () => {
+      const diff = Math.max(0, Math.ceil((verificationExpiresAt - Date.now()) / 1000));
+      setSecondsRemaining(diff);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 500);
+    return () => window.clearInterval(timer);
+  }, [activeTab, signupStage, verificationExpiresAt]);
+
+  const requestSignupVerificationCode = async () => {
     setSignupError(null);
     setSignupSuccess(null);
 
@@ -135,7 +164,14 @@ export function LandingAuthPage({
 
     setSignupLoading(true);
     try {
-      const payload = await apiRequest<ClientAuthPayload>('/api/auth/register', {
+      const res = await apiRequest<{
+        ok: boolean;
+        email: string;
+        expiresAt: string;
+        expiresInSeconds?: number;
+        emailDelivered?: boolean;
+        previewCode?: string | null;
+      }>('/api/auth/register/request-code', {
         method: 'POST',
         body: {
           fullName: fullName.trim(),
@@ -146,14 +182,88 @@ export function LandingAuthPage({
           password: signupPassword,
         },
       });
-      setSignupSuccess('Account created successfully. Opening your dashboard...');
-      window.setTimeout(() => {
-        onClientAuthenticated(payload);
-      }, 450);
+      const expiresMs = new Date(res.expiresAt).getTime();
+      setVerificationEmail(res.email);
+      setVerificationExpiresAt(Number.isFinite(expiresMs) ? expiresMs : Date.now() + 60_000);
+      setSecondsRemaining(res.expiresInSeconds || 60);
+      setVerificationEmailDelivered(Boolean(res.emailDelivered));
+      setVerificationPreviewCode(res.previewCode || null);
+      setVerificationCodeInput('');
+      setCopiedSignupCode(false);
+      setSignupStage('verify');
     } catch (err) {
-      setSignupError(err instanceof ApiError ? err.message : 'Unable to create account.');
+      setSignupError(err instanceof ApiError ? err.message : 'Unable to send verification code.');
     } finally {
       setSignupLoading(false);
+    }
+  };
+
+  const handleSignUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await requestSignupVerificationCode();
+  };
+
+  const handleVerifyAndOpenAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSignupError(null);
+    setSignupSuccess(null);
+    const cleaned = verificationCodeInput.replace(/\D/g, '').slice(0, 6);
+    if (cleaned.length !== 6) {
+      setSignupError('Please paste or enter the 6-digit verification code sent to your email.');
+      return;
+    }
+    if (secondsRemaining <= 0) {
+      setSignupError('Your 1-minute code has expired. Click Resend Code to generate a fresh code.');
+      return;
+    }
+
+    setSignupLoading(true);
+    try {
+      const payload = await apiRequest<ClientAuthPayload>('/api/auth/register/verify', {
+        method: 'POST',
+        body: {
+          email: verificationEmail || signupEmail.trim().toLowerCase(),
+          code: cleaned,
+        },
+      });
+      setSignupSuccess('Email verified! Opening your new CASH account...');
+      window.setTimeout(() => {
+        onClientAuthenticated(payload);
+      }, 400);
+    } catch (err) {
+      setSignupError(err instanceof ApiError ? err.message : 'Unable to verify code and create account.');
+    } finally {
+      setSignupLoading(false);
+    }
+  };
+
+  const handleCopySignupCode = async () => {
+    if (!verificationPreviewCode) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(verificationPreviewCode);
+      }
+      setCopiedSignupCode(true);
+      window.setTimeout(() => setCopiedSignupCode(false), 2000);
+    } catch {
+      setCopiedSignupCode(true);
+    }
+  };
+
+  const handlePasteSignupCode = async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        const text = (await navigator.clipboard.readText()).replace(/\D/g, '').slice(0, 6);
+        if (text) {
+          setVerificationCodeInput(text);
+          return;
+        }
+      }
+    } catch {
+      // fallback below if previewCode is available
+    }
+    if (verificationPreviewCode) {
+      setVerificationCodeInput(verificationPreviewCode);
     }
   };
 
@@ -440,7 +550,7 @@ export function LandingAuthPage({
           </div>
 
           <AnimatePresence mode="wait">
-            {activeTab === 'signup' && (
+            {activeTab === 'signup' && signupStage === 'form' && (
               <motion.form
                 key="signup-form"
                 initial={{ opacity: 0, x: -6 }}
@@ -628,10 +738,174 @@ export function LandingAuthPage({
                   {signupLoading ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
+                    <Mail className="w-4 h-4" />
+                  )}
+                  <span>{signupLoading ? 'Sending Verification Code...' : 'Continue & Send Email Code'}</span>
+                </button>
+              </motion.form>
+            )}
+
+            {activeTab === 'signup' && signupStage === 'verify' && (
+              <motion.form
+                key="signup-verify"
+                initial={{ opacity: 0, x: 6 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: -6 }}
+                transition={{ duration: 0.16 }}
+                onSubmit={handleVerifyAndOpenAccount}
+                className="space-y-4"
+              >
+                {signupError && (
+                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                    {signupError}
+                  </div>
+                )}
+                {signupSuccess && (
+                  <div className="rounded-xl p-3 bg-[#00D632]/15 border border-[#00D632]/40 text-xs text-[#009924] dark:text-[#00D632] flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{signupSuccess}</span>
+                  </div>
+                )}
+
+                {/* Cash App ($) Icon Verification Prompt */}
+                <div className="rounded-2xl p-4 bg-[#00D632]/10 border border-[#00D632]/40 space-y-3">
+                  <div className="flex items-start gap-3">
+                    <div className="w-11 h-11 rounded-xl bg-[#00D632] flex items-center justify-center shadow-[0_0_24px_rgba(0,214,50,0.35)] shrink-0">
+                      <DollarSign className="w-6 h-6 text-black stroke-[2.75]" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-xs font-extrabold uppercase tracking-wider text-neutral-950 dark:text-white">
+                          CASH Verification Code Sent
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-mono font-bold tabular-nums ${
+                            secondsRemaining > 15
+                              ? 'text-[#009924] dark:text-[#00D632]'
+                              : secondsRemaining > 0
+                                ? 'text-amber-600 dark:text-[#F5B942]'
+                                : 'text-red-600 dark:text-[#FF4545]'
+                          }`}
+                        >
+                          <Clock className="w-3 h-3" />
+                          <span>
+                            {secondsRemaining > 0
+                              ? `0:${String(secondsRemaining).padStart(2, '0')}`
+                              : 'Expired'}
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-xs text-neutral-700 dark:text-neutral-200 leading-relaxed">
+                        Paste the 6-digit verification code sent to your email address:{' '}
+                        <span className="font-mono font-bold text-[#009924] dark:text-[#00D632] break-all">
+                          {verificationEmail}
+                        </span>
+                        . This code expires in 1 minute.
+                      </p>
+                    </div>
+                  </div>
+
+                  {!verificationEmailDelivered && verificationPreviewCode && (
+                    <div className="rounded-xl p-3 bg-white dark:bg-black border border-neutral-200 dark:border-[#222222] space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-[#A1A1A1]">
+                        <span>Email preview mode · Copy &amp; paste before timer ends</span>
+                        <span className="font-mono font-semibold text-[#009924] dark:text-[#00D632]">60s</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          data-testid="signup-preview-code"
+                          className="font-mono text-xl font-extrabold tracking-[0.26em] text-neutral-950 dark:text-white select-all tabular-nums"
+                        >
+                          {verificationPreviewCode}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySignupCode()}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#1A1A1A] border border-neutral-200 dark:border-[#2A2A2A] text-[11px] font-semibold cursor-pointer"
+                          >
+                            {copiedSignupCode ? (
+                              <Check className="w-3.5 h-3.5 text-[#00D632]" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            <span>{copiedSignupCode ? 'Copied' : 'Copy'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setVerificationCodeInput(verificationPreviewCode)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-[11px] font-bold cursor-pointer"
+                          >
+                            <ClipboardPaste className="w-3.5 h-3.5" />
+                            <span>Paste</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1]">
+                      Paste 6-Digit Email Verification Code
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void handlePasteSignupCode()}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#009924] dark:text-[#00D632] hover:underline cursor-pointer"
+                    >
+                      <ClipboardPaste className="w-3 h-3" />
+                      <span>Paste Code</span>
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    required
+                    maxLength={6}
+                    value={verificationCodeInput}
+                    onChange={(e) => setVerificationCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="w-full px-3.5 py-3 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-center text-xl font-mono font-bold tracking-[0.35em] text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={signupLoading || secondsRemaining <= 0 || verificationCodeInput.length !== 6}
+                  className="w-full py-3 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-sm transition-colors disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {signupLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
                     <ArrowRight className="w-4 h-4" />
                   )}
-                  <span>{signupLoading ? 'Creating Account...' : 'Create Account'}</span>
+                  <span>{signupLoading ? 'Opening Account...' : 'Verify Code & Open Account'}</span>
                 </button>
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={signupLoading}
+                    onClick={() => void requestSignupVerificationCode()}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#009924] dark:text-[#00D632] hover:underline disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${signupLoading ? 'animate-spin' : ''}`} />
+                    <span>Resend Code (1 min)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={signupLoading}
+                    onClick={() => {
+                      setSignupStage('form');
+                      setSignupError(null);
+                    }}
+                    className="text-xs text-neutral-600 dark:text-[#A1A1A1] hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+                  >
+                    Edit Info
+                  </button>
+                </div>
               </motion.form>
             )}
 

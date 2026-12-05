@@ -10,6 +10,9 @@ import type {
   AdminActivityLogRecord,
   AdminContactInquiryRecord,
   AdminOverviewStats,
+  ChatMessageRecord,
+  ChatSenderRole,
+  ChatThreadSummary,
   ClientUser,
   ClientWithBalances,
   DailyChartPoint,
@@ -234,12 +237,50 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS chat_threads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    client_email TEXT NOT NULL DEFAULT '',
+    escalated INTEGER NOT NULL DEFAULT 0,
+    escalation_reason TEXT,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    client_email TEXT NOT NULL DEFAULT '',
+    sender_role TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    message TEXT NOT NULL,
+    escalated INTEGER NOT NULL DEFAULT 0,
+    read_by_admin INTEGER NOT NULL DEFAULT 0,
+    read_by_client INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS registration_verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    country TEXT NOT NULL,
+    country_code TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_transactions_user_id ON transactions(user_id);
   CREATE INDEX IF NOT EXISTS idx_loading_user_id ON loading_requests(user_id);
   CREATE INDEX IF NOT EXISTS idx_withdrawal_user_id ON withdrawal_requests(user_id);
   CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
   CREATE INDEX IF NOT EXISTS idx_fee_payments_user_id ON withdrawal_fee_payments(user_id);
+  CREATE INDEX IF NOT EXISTS idx_chat_messages_user_id ON chat_messages(user_id);
+  CREATE INDEX IF NOT EXISTS idx_reg_verif_email ON registration_verifications(email);
 `);
 
 const migrationStatements = [
@@ -257,6 +298,8 @@ const migrationStatements = [
   `ALTER TABLE loading_requests ADD COLUMN target_account TEXT`,
   `ALTER TABLE demo_activities ADD COLUMN cash_tag TEXT NOT NULL DEFAULT ''`,
   `ALTER TABLE withdrawal_fee_payments ADD COLUMN gift_card_image_url TEXT`,
+  `ALTER TABLE chat_threads ADD COLUMN client_email TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE chat_messages ADD COLUMN client_email TEXT NOT NULL DEFAULT ''`,
 ];
 for (const sql of migrationStatements) {
   try {
@@ -767,6 +810,7 @@ export function getAdminStatusBreakdown(): StatusBreakdown {
     successful: 0,
     on_hold: 0,
     rejected: 0,
+    declined: 0,
   };
 
   const rows = db
@@ -850,6 +894,85 @@ export function mapContactInquiryRow(row: Record<string, unknown>): AdminContact
     message: String(row.message),
     createdAt: String(row.created_at),
   };
+}
+
+export function mapChatMessageRow(row: Record<string, unknown>): ChatMessageRecord {
+  const emailVal = row.client_email ? String(row.client_email) : row.user_email ? String(row.user_email) : undefined;
+  return {
+    id: Number(row.id),
+    userId: Number(row.user_id),
+    clientEmail: emailVal || undefined,
+    senderRole: String(row.sender_role) as ChatSenderRole,
+    senderName: String(row.sender_name),
+    message: String(row.message),
+    escalated: Boolean(row.escalated),
+    readByAdmin: Boolean(row.read_by_admin),
+    readByClient: Boolean(row.read_by_client),
+    createdAt: String(row.created_at),
+  };
+}
+
+export function getClientChatMessages(userId: number): ChatMessageRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT m.*, u.email AS user_email
+       FROM chat_messages m
+       JOIN users u ON u.id = m.user_id
+       WHERE m.user_id = ?
+       ORDER BY m.id ASC
+       LIMIT 200`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+  return rows.map(mapChatMessageRow);
+}
+
+export function getClientChatThreadState(userId: number): { escalated: boolean; escalationReason: string | null } {
+  const row = db
+    .prepare(`SELECT escalated, escalation_reason FROM chat_threads WHERE user_id = ?`)
+    .get(userId) as { escalated: number; escalation_reason: string | null } | undefined;
+  return {
+    escalated: Boolean(row?.escalated),
+    escalationReason: row?.escalation_reason ? String(row.escalation_reason) : null,
+  };
+}
+
+export function getAdminChatThreads(): ChatThreadSummary[] {
+  const usersRows = db
+    .prepare(
+      `SELECT DISTINCT u.id, u.full_name, u.client_code, u.email, u.avatar_url,
+              COALESCE(ct.escalated, 0) AS escalated,
+              ct.escalation_reason,
+              COALESCE(ct.updated_at, (SELECT MAX(created_at) FROM chat_messages m2 WHERE m2.user_id = u.id)) AS thread_updated_at
+       FROM users u
+       JOIN chat_messages m ON m.user_id = u.id
+       LEFT JOIN chat_threads ct ON ct.user_id = u.id
+       ORDER BY thread_updated_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return usersRows.map((u) => {
+    const uid = Number(u.id);
+    const lastMsg = db
+      .prepare(`SELECT message, sender_role, created_at FROM chat_messages WHERE user_id = ? ORDER BY id DESC LIMIT 1`)
+      .get(uid) as { message: string; sender_role: string; created_at: string } | undefined;
+    const unreadRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM chat_messages WHERE user_id = ? AND sender_role = 'client' AND read_by_admin = 0`)
+      .get(uid) as { cnt: number };
+
+    return {
+      userId: uid,
+      clientName: String(u.full_name),
+      clientCode: String(u.client_code),
+      clientEmail: String(u.email),
+      clientAvatarUrl: u.avatar_url ? String(u.avatar_url) : null,
+      escalated: Boolean(u.escalated),
+      escalationReason: u.escalation_reason ? String(u.escalation_reason) : null,
+      unreadCount: Number(unreadRow.cnt) || 0,
+      lastMessage: lastMsg?.message || '',
+      lastSenderRole: (lastMsg?.sender_role || 'client') as ChatSenderRole,
+      updatedAt: lastMsg?.created_at || String(u.thread_updated_at || ''),
+    };
+  });
 }
 
 

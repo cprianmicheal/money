@@ -170,6 +170,26 @@ const SYNC_TABLES: readonly TableSpec[] = [
     name: 'admin_contact_inquiries',
     columns: ['id', 'user_id', 'subject', 'message', 'created_at'],
   },
+  {
+    name: 'chat_threads',
+    columns: ['id', 'user_id', 'escalated', 'escalation_reason', 'updated_at'],
+    boolCols: ['escalated'],
+  },
+  {
+    name: 'chat_messages',
+    columns: [
+      'id',
+      'user_id',
+      'sender_role',
+      'sender_name',
+      'message',
+      'escalated',
+      'read_by_admin',
+      'read_by_client',
+      'created_at',
+    ],
+    boolCols: ['escalated', 'read_by_admin', 'read_by_client'],
+  },
 ];
 
 let cachedClient: SupabaseClient | null = null;

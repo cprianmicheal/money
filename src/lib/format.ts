@@ -59,6 +59,8 @@ export function formatStatusLabel(status: RequestStatus): string {
     case 'on_hold':
       return 'On Hold';
     case 'rejected':
-      return 'Failed';
+      return 'Rejected';
+    case 'declined':
+      return 'Declined';
   }
 }

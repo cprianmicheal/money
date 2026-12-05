@@ -4,6 +4,8 @@ import type {
   AdminActivityLogRecord,
   AdminContactInquiryRecord,
   AdminOverviewStats,
+  ChatMessageRecord,
+  ChatThreadSummary,
   ClientUser,
   ClientWithBalances,
   DailyChartPoint,
@@ -23,6 +25,8 @@ import type {
 } from '../shared/types';
 
 const STORAGE_KEY = 'cash_app_static_ledger_v1';
+const ACTIVE_CLIENT_SESSION_KEY = 'cash_app_static_client_token_v1';
+const CLIENT_SESSION_HOURS = 15 * 24;
 
 // Default seeded admin hash (salted SHA-256)
 const DEFAULT_ADMIN_SALT = 'fc47ad1811de7436a4cc2a8f5a35a04c';
@@ -49,6 +53,26 @@ interface StoredResetToken {
   used: boolean;
 }
 
+interface StaticChatThread {
+  userId: number;
+  escalated: boolean;
+  escalationReason: string | null;
+  updatedAt: string;
+}
+
+interface StoredRegistrationVerification {
+  email: string;
+  fullName: string;
+  country: string;
+  countryCode: string;
+  phone: string;
+  passwordSalt: string;
+  passwordHash: string;
+  codeHash: string;
+  expiresAt: string;
+  used: boolean;
+}
+
 interface StaticStore {
   nextId: number;
   adminConfigured: boolean;
@@ -63,11 +87,14 @@ interface StaticStore {
   auditLogs: AdminActivityLogRecord[];
   recoveryRequests: PasswordRecoveryRequestRecord[];
   resetTokens: StoredResetToken[];
+  registrationVerifications: StoredRegistrationVerification[];
   demoActivities: DemoActivityRecord[];
   sessions: StoredSession[];
   platformSettings: PlatformFeeSettings;
   feePayments: WithdrawalFeePaymentRecord[];
   contactInquiries: AdminContactInquiryRecord[];
+  chatMessages: ChatMessageRecord[];
+  chatThreads: StaticChatThread[];
 }
 
 export class StaticAdapterError extends Error {
@@ -158,11 +185,14 @@ function createInitialStore(): StaticStore {
     auditLogs: [],
     recoveryRequests: [],
     resetTokens: [],
+    registrationVerifications: [],
     demoActivities: defaultDemoActivities(),
     sessions: [],
     platformSettings: defaultPlatformSettings(),
     feePayments: [],
     contactInquiries: [],
+    chatMessages: [],
+    chatThreads: [],
   };
 }
 
@@ -226,6 +256,15 @@ function readStore(): StaticStore {
           }
           if (!Array.isArray(parsed.contactInquiries)) {
             parsed.contactInquiries = [];
+          }
+          if (!Array.isArray(parsed.chatMessages)) {
+            parsed.chatMessages = [];
+          }
+          if (!Array.isArray(parsed.chatThreads)) {
+            parsed.chatThreads = [];
+          }
+          if (!Array.isArray(parsed.registrationVerifications)) {
+            parsed.registrationVerifications = [];
           }
           return parsed;
         }
@@ -464,6 +503,41 @@ function addAudit(store: StaticStore, adminEmail: string, action: string, target
   });
 }
 
+function buildAdminChatThreads(store: StaticStore): ChatThreadSummary[] {
+  const userIds = Array.from(new Set(store.chatMessages.map((m) => m.userId)));
+  const summaries: ChatThreadSummary[] = [];
+  for (const uid of userIds) {
+    const u = store.users.find((x) => x.id === uid);
+    if (!u) continue;
+    const msgs = store.chatMessages.filter((m) => m.userId === uid);
+    const lastMsg = msgs[msgs.length - 1];
+    const thread = store.chatThreads.find((t) => t.userId === uid);
+    const unreadCount = msgs.filter((m) => m.senderRole === 'client' && !m.readByAdmin).length;
+    summaries.push({
+      userId: uid,
+      clientName: u.fullName,
+      clientCode: u.clientCode,
+      clientEmail: u.email,
+      clientAvatarUrl: u.avatarUrl || null,
+      escalated: Boolean(thread?.escalated),
+      escalationReason: thread?.escalationReason || null,
+      unreadCount,
+      lastMessage: lastMsg?.message || '',
+      lastSenderRole: lastMsg?.senderRole || 'client',
+      updatedAt: lastMsg?.createdAt || thread?.updatedAt || new Date().toISOString(),
+    });
+  }
+  return summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+function getChatThreadState(store: StaticStore, userId: number): { escalated: boolean; escalationReason: string | null } {
+  const t = store.chatThreads.find((x) => x.userId === userId);
+  return {
+    escalated: Boolean(t?.escalated),
+    escalationReason: t?.escalationReason || null,
+  };
+}
+
 function buildClientPayload(store: StaticStore, userId: number) {
   const userRow = store.users.find((u) => u.id === userId);
   if (!userRow) throw new StaticAdapterError('Account not found.', 401);
@@ -483,6 +557,8 @@ function buildClientPayload(store: StaticStore, userId: number) {
     notifications: store.notifications.filter((n) => n.userId === userId),
     feeSettings: store.platformSettings || defaultPlatformSettings(),
     feePayments: store.feePayments.filter((p) => p.userId === userId),
+    chatMessages: store.chatMessages.filter((m) => m.userId === userId),
+    chatState: getChatThreadState(store, userId),
   };
 }
 
@@ -494,6 +570,28 @@ function formatWholeOrCentsFee(cents: number): string {
   return `$${(safe / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function setPersistedStaticClientToken(token: string | null) {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    if (token) {
+      window.localStorage.setItem(ACTIVE_CLIENT_SESSION_KEY, token);
+    } else {
+      window.localStorage.removeItem(ACTIVE_CLIENT_SESSION_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function getPersistedStaticClientToken(): string | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    return window.localStorage.getItem(ACTIVE_CLIENT_SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
 function createSession(store: StaticStore, subjectType: 'client' | 'admin', subjectId: number, subjectEmail: string, hours: number): string {
   const token = randomHex(24);
   const expiresAt = new Date(Date.now() + hours * 3600_000).toISOString();
@@ -502,9 +600,10 @@ function createSession(store: StaticStore, subjectType: 'client' | 'admin', subj
 }
 
 function requireClientUser(store: StaticStore, token?: string | null): StoredUser {
-  if (!token) throw new StaticAdapterError('Authentication required.', 401);
+  const resolvedToken = token || getPersistedStaticClientToken();
+  if (!resolvedToken) throw new StaticAdapterError('Authentication required.', 401);
   const now = new Date().toISOString();
-  const sess = store.sessions.find((s) => s.token === token && s.subjectType === 'client' && s.expiresAt > now);
+  const sess = store.sessions.find((s) => s.token === resolvedToken && s.subjectType === 'client' && s.expiresAt > now);
   if (!sess) throw new StaticAdapterError('Session expired or invalid. Please sign in again.', 401);
   const user = store.users.find((u) => u.id === sess.subjectId);
   if (!user) throw new StaticAdapterError('Account not found.', 401);
@@ -520,7 +619,7 @@ function requireAdminSession(store: StaticStore, token?: string | null): StoredS
 }
 
 function formatUsd(cents: number): string {
-  return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+  return formatWholeOrCentsFee(cents);
 }
 
 function formatStatusLabel(status: RequestStatus): string {
@@ -530,13 +629,15 @@ function formatStatusLabel(status: RequestStatus): string {
     case 'processing':
       return 'Processing';
     case 'approved':
-      return 'Approval';
+      return 'Approved';
     case 'successful':
       return 'Credited';
     case 'on_hold':
       return 'On Hold';
     case 'rejected':
-      return 'Failed';
+      return 'Rejected';
+    case 'declined':
+      return 'Declined';
   }
 }
 
@@ -565,7 +666,7 @@ export async function handleStaticApiRequest<T>(
   }
 
   // ---- CLIENT AUTH ----
-  if (method === 'POST' && cleanPath === '/api/auth/register') {
+  if (method === 'POST' && cleanPath === '/api/auth/register/request-code') {
     const fullName = String(body.fullName || '').trim();
     const country = String(body.country || '').trim();
     const countryCode = String(body.countryCode || '').trim();
@@ -591,15 +692,79 @@ export async function handleStaticApiRequest<T>(
     }
 
     const { salt, hash } = await hashWithSalt(password);
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const codeHash = await sha256Hex(code);
+    const expiresAt = new Date(Date.now() + 60 * 1000).toISOString();
+
+    for (const item of store.registrationVerifications) {
+      if (item.email.toLowerCase() === email && !item.used) {
+        item.used = true;
+      }
+    }
+    store.registrationVerifications.push({
+      email,
+      fullName,
+      country,
+      countryCode,
+      phone: fullPhone,
+      passwordSalt: salt,
+      passwordHash: hash,
+      codeHash,
+      expiresAt,
+      used: false,
+    });
+    writeStore(store);
+
+    return {
+      ok: true,
+      email,
+      expiresAt,
+      expiresInSeconds: 60,
+      emailDelivered: false,
+      previewCode: code,
+    } as T;
+  }
+
+  if (method === 'POST' && (cleanPath === '/api/auth/register/verify' || cleanPath === '/api/auth/register')) {
+    const email = String(body.email || '').trim().toLowerCase();
+    const code = String(body.code || '').trim();
+    if (!email || !/^\d{6}$/.test(code)) {
+      throw new StaticAdapterError('Enter the 6-digit verification code sent to your email.', 400);
+    }
+
+    const pending = [...store.registrationVerifications]
+      .reverse()
+      .find((item) => item.email.toLowerCase() === email && !item.used);
+    if (!pending) {
+      throw new StaticAdapterError('No active verification code found. Please request a new code.', 400);
+    }
+    if (Date.now() > new Date(pending.expiresAt).getTime()) {
+      pending.used = true;
+      writeStore(store);
+      throw new StaticAdapterError('Verification code expired (1-minute limit). Click Resend Code to get a new one.', 400);
+    }
+    const providedHash = await sha256Hex(code);
+    if (providedHash !== pending.codeHash) {
+      throw new StaticAdapterError('Incorrect verification code. Please check your email and paste the exact 6-digit code.', 400);
+    }
+
+    if (store.users.some((u) => u.email.toLowerCase() === email)) {
+      throw new StaticAdapterError('An account with this email address already exists.', 409);
+    }
+    if (store.users.some((u) => u.phone === pending.phone)) {
+      throw new StaticAdapterError('An account with this phone number already exists.', 409);
+    }
+
+    pending.used = true;
     const now = new Date().toISOString();
     const newUser: StoredUser = {
       id: nextId(store),
       clientCode: `CL-${randomHex(4).toUpperCase()}`,
-      fullName,
+      fullName: pending.fullName,
       email,
-      phone: fullPhone,
-      country,
-      countryCode,
+      phone: pending.phone,
+      country: pending.country,
+      countryCode: pending.countryCode,
       cashTag: '',
       avatarUrl: null,
       accountStatus: 'active',
@@ -614,18 +779,19 @@ export async function handleStaticApiRequest<T>(
       payoutChoicePrompt: null,
       payoutChoiceUpdatedAt: null,
       createdAt: now,
-      passwordSalt: salt,
-      passwordHash: hash,
+      passwordSalt: pending.passwordSalt,
+      passwordHash: pending.passwordHash,
     };
     store.users.unshift(newUser);
     addNotification(
       store,
       newUser.id,
       'Welcome to CASH',
-      `Your Cash loading account (${newUser.clientCode}) is active. Funds loaded by an administrator and transaction records appear here anytime.`,
+      `Your email (${newUser.email}) is verified and your Cash loading account (${newUser.clientCode}) is active. All support records are connected to your email.`,
       'account'
     );
-    const token = createSession(store, 'client', newUser.id, newUser.email, 24);
+    const token = createSession(store, 'client', newUser.id, newUser.email, CLIENT_SESSION_HOURS);
+    setPersistedStaticClientToken(token);
     writeStore(store);
     emitSyncEvent('admin:sync');
     return { token, ...buildClientPayload(store, newUser.id) } as T;
@@ -644,16 +810,29 @@ export async function handleStaticApiRequest<T>(
     if (user.accountStatus === 'suspended') {
       throw new StaticAdapterError('This account has been suspended. Please contact an administrator for assistance.', 403);
     }
-    const token = createSession(store, 'client', user.id, user.email, 24);
+    const token = createSession(store, 'client', user.id, user.email, CLIENT_SESSION_HOURS);
+    setPersistedStaticClientToken(token);
     writeStore(store);
     return { token, ...buildClientPayload(store, user.id) } as T;
   }
 
+  if (method === 'GET' && cleanPath === '/api/auth/session') {
+    const resolvedToken = options.token || getPersistedStaticClientToken();
+    const user = requireClientUser(store, resolvedToken);
+    if (user.accountStatus === 'suspended') {
+      setPersistedStaticClientToken(null);
+      throw new StaticAdapterError('Your account is currently suspended.', 403);
+    }
+    return { token: resolvedToken!, ...buildClientPayload(store, user.id) } as T;
+  }
+
   if (method === 'POST' && cleanPath === '/api/auth/logout') {
-    if (options.token) {
-      store.sessions = store.sessions.filter((s) => s.token !== options.token);
+    const resolvedToken = options.token || getPersistedStaticClientToken();
+    if (resolvedToken) {
+      store.sessions = store.sessions.filter((s) => s.token !== resolvedToken);
       writeStore(store);
     }
+    setPersistedStaticClientToken(null);
     return { ok: true } as T;
   }
 
@@ -800,8 +979,79 @@ export async function handleStaticApiRequest<T>(
   }
 
   if (method === 'POST' && cleanPath === '/api/client/loading-requests') {
-    requireClientUser(store, options.token);
-    throw new StaticAdapterError('Only an administrator can load funds into client accounts.', 403);
+    const user = requireClientUser(store, options.token);
+    if (user.accountStatus === 'suspended') throw new StaticAdapterError('Your account is suspended.', 403);
+    const amountDollars = Number(body.amount || 0);
+    if (!Number.isFinite(amountDollars) || amountDollars < 100 || amountDollars > 500000) {
+      throw new StaticAdapterError('Fund request amount must be between $100 and $500,000.', 400);
+    }
+    const amountCents = Math.round(amountDollars * 100);
+    const targetAccount: PayoutAccountType =
+      body.targetAccount === 'bitcoin' ? 'bitcoin' : body.targetAccount === 'transfer' ? 'transfer' : 'dollar';
+    const labelMap: Record<PayoutAccountType, string> = {
+      dollar: 'Dollar Account',
+      bitcoin: 'Bitcoin Account',
+      transfer: 'Cash App',
+    };
+    const accountLabel = labelMap[targetAccount];
+    const dest =
+      targetAccount === 'dollar'
+        ? user.dollarAccount
+        : targetAccount === 'bitcoin'
+          ? user.bitcoinAccount
+          : user.transferAccount || user.cashTag;
+    const reference = genRef('LD');
+    const now = new Date().toISOString();
+    const formattedWhole = formatWholeOrCentsFee(amountCents);
+    const desc = String(body.description || '').trim() || `Client Fund Request (${formattedWhole}) · ${accountLabel}`;
+
+    const lr: LoadingRequestRecord = {
+      id: nextId(store),
+      userId: user.id,
+      amount: amountCents,
+      cashTag: user.cashTag || accountLabel,
+      paymentReference: dest || accountLabel,
+      targetAccount,
+      reference,
+      status: 'pending',
+      description: desc,
+      holdReason: null,
+      reviewedBy: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.loadingRequests.unshift(lr);
+    store.transactions.unshift({
+      id: nextId(store),
+      userId: user.id,
+      transactionType: 'funds_loaded',
+      channel: 'Cash loading',
+      targetAccount,
+      amount: amountCents,
+      status: 'pending',
+      reference,
+      description: desc,
+      holdReason: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    store.contactInquiries.unshift({
+      id: nextId(store),
+      userId: user.id,
+      subject: `Fund Request (${reference}) · ${formattedWhole}`,
+      message: `${user.fullName} (${user.clientCode}) requested ${formattedWhole} for withdrawal into ${accountLabel}.`,
+      createdAt: now,
+    });
+    addNotification(
+      store,
+      user.id,
+      `Fund Request Submitted — ${formattedWhole}`,
+      `Your request for ${formattedWhole} (${reference}) to ${accountLabel} has been submitted for administrator review.`,
+      'loading'
+    );
+    writeStore(store);
+    emitSyncEvent('admin:sync');
+    return { loadingRequest: lr, dashboard: buildClientPayload(store, user.id) } as T;
   }
 
   if (method === 'POST' && cleanPath === '/api/client/withdrawals') {
@@ -1060,6 +1310,171 @@ export async function handleStaticApiRequest<T>(
     return buildClientPayload(store, user.id) as T;
   }
 
+  if (method === 'GET' && cleanPath === '/api/client/chat') {
+    const user = requireClientUser(store, options.token);
+    for (const m of store.chatMessages) {
+      if (m.userId === user.id) m.readByClient = true;
+    }
+    writeStore(store);
+    return {
+      messages: store.chatMessages.filter((m) => m.userId === user.id),
+      threadState: getChatThreadState(store, user.id),
+    } as T;
+  }
+
+  if (method === 'POST' && cleanPath === '/api/client/chat') {
+    const user = requireClientUser(store, options.token);
+    const message = String(body.message || '').trim();
+    if (!message) throw new StaticAdapterError('Please enter a message.', 400);
+    const now = new Date().toISOString();
+    let thread = store.chatThreads.find((t) => t.userId === user.id);
+    if (!thread) {
+      thread = { userId: user.id, escalated: false, escalationReason: null, updatedAt: now };
+      store.chatThreads.push(thread);
+    }
+    store.chatMessages.push({
+      id: nextId(store),
+      userId: user.id,
+      clientEmail: user.email,
+      senderRole: 'client',
+      senderName: user.fullName,
+      message,
+      escalated: thread.escalated,
+      readByAdmin: false,
+      readByClient: true,
+      createdAt: now,
+    });
+    if (!thread.escalated) {
+      const count = store.chatMessages.filter((m) => m.userId === user.id && m.senderRole === 'client').length;
+      const lower = message.toLowerCase();
+      const firstName = user.fullName.split(' ')[0] || user.fullName;
+      const balances = calculateBalances(store, user.id);
+      const userLoads = store.loadingRequests.filter((r) => r.userId === user.id);
+      const userWithdrawals = store.withdrawalRequests.filter((r) => r.userId === user.id);
+      const isSatisfied =
+        /\b(yes|satisfied|thank|thanks|helpful|clear|got it|good|perfect|great|okay|ok)\b/.test(lower) &&
+        !/\b(not satisfied|no|unsatisfied|not helpful|still need)\b/.test(lower);
+      const wantsHuman =
+        count >= 6 ||
+        /\b(not satisfied|unsatisfied|no|still need|human|agent|admin|approve|release|stuck|person|representative)\b/.test(lower);
+
+      if (wantsHuman) {
+        thread.escalated = true;
+        thread.escalationReason = 'Transferred to human agent by Leo';
+        store.chatMessages.push({
+          id: nextId(store),
+          userId: user.id,
+          clientEmail: user.email,
+          senderRole: 'ai',
+          senderName: 'Leo',
+          message: `I hear you, ${firstName} — I want to make sure you feel completely taken care of. Please wait a moment while I connect you with a human agent. Your full record under ${user.email} has been sent to our administrator inbox and a reply will arrive here shortly.`,
+          escalated: true,
+          readByAdmin: false,
+          readByClient: true,
+          createdAt: new Date().toISOString(),
+        });
+      } else if (isSatisfied) {
+        store.chatMessages.push({
+          id: nextId(store),
+          userId: user.id,
+          clientEmail: user.email,
+          senderRole: 'ai',
+          senderName: 'Leo',
+          message: `I'm really glad that helped, ${firstName}! I've kept your full conversation and account record saved under ${user.email} (${userLoads.length} fund request(s), ${userWithdrawals.length} withdrawal(s), available balance ${formatUsd(balances.availableBalance)}). Reach back out anytime you need me!`,
+          escalated: false,
+          readByAdmin: true,
+          readByClient: true,
+          createdAt: new Date().toISOString(),
+        });
+      } else {
+        let reply: string;
+        if (lower.includes('fee') || lower.includes('250')) {
+          reply = `Let me check your record under ${user.email}, ${firstName}. A withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment. You currently have ${formatUsd(balances.availableBalance)} available and ${formatUsd(balances.pendingBalance)} pending. Does that clear things up for you, or would you like me to clarify anything else?`;
+        } else if (lower.includes('request') || lower.includes('fund')) {
+          reply = `On your record for ${user.email}, ${firstName}, you currently have ${userLoads.length} fund request(s). You can open Request Fund right after Profile in the menu to choose $2,000–$30,000 for administrator review. Are you satisfied with how this works, or should I walk through it further?`;
+        } else if (lower.includes('balance') || lower.includes('withdraw') || lower.includes('record') || lower.includes('history')) {
+          reply = `Looking at your saved record for ${user.email}: Available Balance is ${formatUsd(balances.availableBalance)}, Pending Balance is ${formatUsd(balances.pendingBalance)}, and Total Withdrawn is ${formatUsd(balances.totalWithdrawn)} across ${userWithdrawals.length} withdrawal(s). Does that match what you expected, ${firstName}? Let me know if you're satisfied or want a human agent to review it.`;
+        } else {
+          reply = `I'm Leo, and I have your full CASH record open under ${user.email} (${firstName} · ${user.clientCode}). I can walk you through your ${formatUsd(balances.availableBalance)} balance, Request Fund options, or withdrawal fee steps — and save our chat right to your email. Does that help, or would you like to speak with a human agent?`;
+        }
+        store.chatMessages.push({
+          id: nextId(store),
+          userId: user.id,
+          clientEmail: user.email,
+          senderRole: 'ai',
+          senderName: 'Leo',
+          message: reply,
+          escalated: false,
+          readByAdmin: true,
+          readByClient: true,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+    thread.updatedAt = new Date().toISOString();
+    writeStore(store);
+    emitSyncEvent('admin:sync');
+    return {
+      messages: store.chatMessages.filter((m) => m.userId === user.id),
+      threadState: getChatThreadState(store, user.id),
+      escalated: thread.escalated,
+    } as T;
+  }
+
+  if (method === 'POST' && cleanPath === '/api/client/chat/escalate') {
+    const user = requireClientUser(store, options.token);
+    const now = new Date().toISOString();
+    let thread = store.chatThreads.find((t) => t.userId === user.id);
+    if (!thread) {
+      thread = { userId: user.id, escalated: true, escalationReason: 'Client requested human agent', updatedAt: now };
+      store.chatThreads.push(thread);
+    } else {
+      thread.escalated = true;
+      thread.escalationReason = 'Client requested human agent';
+      thread.updatedAt = now;
+    }
+    store.chatMessages.push({
+      id: nextId(store),
+      userId: user.id,
+      clientEmail: user.email,
+      senderRole: 'system',
+      senderName: 'Support Transfer',
+      message: `Please wait while Leo connects you with a human agent. Your record under ${user.email} has been sent to our administrator inbox and a reply will arrive here shortly.`,
+      escalated: true,
+      readByAdmin: false,
+      readByClient: true,
+      createdAt: now,
+    });
+    writeStore(store);
+    emitSyncEvent('admin:sync');
+    return {
+      messages: store.chatMessages.filter((m) => m.userId === user.id),
+      threadState: getChatThreadState(store, user.id),
+      escalated: true,
+    } as T;
+  }
+
+  if (method === 'POST' && cleanPath === '/api/client/chat/email-record') {
+    const user = requireClientUser(store, options.token);
+    const messages = store.chatMessages.filter((m) => m.userId === user.id);
+    const balances = calculateBalances(store, user.id);
+    addNotification(
+      store,
+      user.id,
+      `Leo Chat Record Saved to ${user.email}`,
+      `${messages.length} conversation record(s) and account summary (${formatUsd(balances.availableBalance)} available) are linked and saved to your registered email (${user.email}).`,
+      'chat'
+    );
+    writeStore(store);
+    emitSyncEvent('client:sync');
+    return {
+      ok: true,
+      email: user.email,
+      emailDelivered: false,
+      messageCount: messages.length,
+    } as T;
+  }
+
   // ---- ADMIN AUTH ----
   if (method === 'GET' && cleanPath === '/api/admin/status') {
     return { configured: store.adminConfigured, envManaged: false } as T;
@@ -1147,7 +1562,7 @@ export async function handleStaticApiRequest<T>(
         requests: dayTxs.length,
       });
     }
-    const statusBreakdown: StatusBreakdown = { pending: 0, processing: 0, approved: 0, successful: 0, on_hold: 0, rejected: 0 };
+    const statusBreakdown: StatusBreakdown = { pending: 0, processing: 0, approved: 0, successful: 0, on_hold: 0, rejected: 0, declined: 0 };
     for (const r of [...store.loadingRequests, ...store.withdrawalRequests]) {
       statusBreakdown[r.status] = (statusBreakdown[r.status] || 0) + 1;
     }
@@ -1198,6 +1613,7 @@ export async function handleStaticApiRequest<T>(
           clientEmail: u?.email,
         };
       }),
+      chatThreads: buildAdminChatThreads(store),
     } as T;
   }
 
@@ -1305,13 +1721,21 @@ export async function handleStaticApiRequest<T>(
       updatedAt: now,
     });
     const updatedBalances = calculateBalances(store, uid);
-    addNotification(store, uid, txType === 'refund' ? 'Refund Issued' : 'Balance Adjustment', `${formatUsd(Math.abs(amountCents))} (${ref}): ${String(body.description || '')}`, 'transaction');
+    addNotification(
+      store,
+      uid,
+      txType === 'refund' ? 'Refund Issued' : 'Balance Adjustment',
+      amountCents < 0
+        ? `${formatUsd(Math.abs(amountCents))} (${ref}): ${String(body.description || '')}`
+        : `${formatUsd(amountCents)} has been credited to your account balance. Ref: ${ref}.`,
+      'transaction'
+    );
     if (u && amountCents > 0) {
       addNotification(
         store,
         uid,
-        `Cash Deposit Confirmation Sent to ${u.email}`,
-        `Automated confirmation message sent to ${u.email}: ${formatUsd(amountCents)} (${ref}) credited to your Cash loading account. Updated available balance: ${formatUsd(updatedBalances.availableBalance)}.`,
+        `Cash App Credit Sent to ${u.email}`,
+        `${formatUsd(amountCents)} has been credited to your account balance. Confirmation sent to ${u.email} (${ref}).`,
         'loading_email'
       );
     }
@@ -1393,16 +1817,16 @@ export async function handleStaticApiRequest<T>(
       addNotification(
         store,
         uid,
-        `Cash Loading Approval Recorded — ${formatUsd(amountCents)}`,
-        `${formatUsd(amountCents)} (${reference}) to your ${accountLabel} (${dest}) via Cash loading is marked Approval and awaiting final credit.`,
+        `Fund Request Approved — ${formatUsd(amountCents)}`,
+        `${formatUsd(amountCents)} (${reference}) to your ${accountLabel} (${dest}) has been accepted and approved, awaiting final credit.`,
         'loading'
       );
     } else {
       addNotification(
         store,
         uid,
-        `Cash Deposit Credited · Confirmation Sent to ${u.email}`,
-        `Automated confirmation sent to ${u.email}: ${formatUsd(amountCents)} has been credited to your ${accountLabel} (${dest}) · Ref ${reference} via Cash loading. Updated available balance: ${formatUsd(updatedBalances.availableBalance)}.`,
+        `${formatUsd(amountCents)} Credited to Your Balance`,
+        `${formatUsd(amountCents)} has been credited to your account balance (${accountLabel} · ${dest} · Ref ${reference}). Confirmation sent to ${u.email}.`,
         'loading_email'
       );
     }
@@ -1423,51 +1847,64 @@ export async function handleStaticApiRequest<T>(
     if (!lr) throw new StaticAdapterError('Loading request not found.', 404);
     const nextStatus = body.status as RequestStatus;
     const reason = String(body.reason || '').trim();
-    if ((nextStatus === 'on_hold' || nextStatus === 'rejected') && !reason) {
+    if ((nextStatus === 'on_hold' || nextStatus === 'rejected' || nextStatus === 'declined') && !reason) {
       throw new StaticAdapterError(`Please provide a reason for ${formatStatusLabel(nextStatus)}.`, 400);
     }
+    const nextAmountCents =
+      body.approvedAmount !== undefined && (nextStatus === 'approved' || nextStatus === 'successful') && Number(body.approvedAmount) >= 1
+        ? Math.round(Number(body.approvedAmount) * 100)
+        : lr.amount;
     lr.status = nextStatus;
+    lr.amount = nextAmountCents;
     lr.holdReason = reason || null;
     lr.reviewedBy = adminSess.subjectEmail;
     lr.updatedAt = new Date().toISOString();
     const tx = store.transactions.find((t) => t.reference === lr.reference);
     if (tx) {
       tx.status = nextStatus;
+      tx.amount = nextAmountCents;
       tx.holdReason = reason || null;
       tx.updatedAt = lr.updatedAt;
     }
     const client = store.users.find((u) => u.id === lr.userId);
-    const updatedBalances = calculateBalances(store, lr.userId);
     if (nextStatus === 'successful' && client) {
       addNotification(
         store,
         lr.userId,
-        `Cash Deposit Credited · Confirmation Sent to ${client.email}`,
-        `Automated confirmation sent to ${client.email}: Your ${formatUsd(lr.amount)} deposit (${lr.reference}) has been credited. Updated available balance: ${formatUsd(updatedBalances.availableBalance)}.`,
+        `${formatUsd(lr.amount)} Credited to Your Balance`,
+        `${formatUsd(lr.amount)} has been credited to your account balance (Ref: ${lr.reference}). Email confirmation sent to ${client.email}.`,
         'loading_email'
+      );
+    } else if (nextStatus === 'declined') {
+      addNotification(
+        store,
+        lr.userId,
+        'Fund Request Declined',
+        `Your fund request ${lr.reference} (${formatUsd(lr.amount)}) was declined. Reason: ${reason}`,
+        'loading'
       );
     } else if (nextStatus === 'rejected') {
       addNotification(
         store,
         lr.userId,
-        'Loading Request Failed',
-        `Your loading request ${lr.reference} (${formatUsd(lr.amount)}) failed. Reason: ${reason}`,
+        'Fund Request Rejected',
+        `Your fund request ${lr.reference} (${formatUsd(lr.amount)}) was rejected. Reason: ${reason}`,
         'loading'
       );
     } else if (nextStatus === 'approved') {
       addNotification(
         store,
         lr.userId,
-        'Loading Request Approval Recorded',
-        `Your loading request ${lr.reference} (${formatUsd(lr.amount)}) has received Approval and is queued for crediting.`,
+        `Fund Request Accepted & Approved — ${formatUsd(lr.amount)}`,
+        `Your fund request ${lr.reference} for ${formatUsd(lr.amount)} has been accepted and approved by the administrator and is ready for crediting.`,
         'loading'
       );
     } else {
       addNotification(
         store,
         lr.userId,
-        `Loading Request ${formatStatusLabel(nextStatus)}`,
-        `Your loading request ${lr.reference} (${formatUsd(lr.amount)}) is now ${formatStatusLabel(nextStatus)}.${reason ? ` Reason: ${reason}` : ''}`,
+        `Fund Request ${formatStatusLabel(nextStatus)}`,
+        `Your fund request ${lr.reference} (${formatUsd(lr.amount)}) is now ${formatStatusLabel(nextStatus)}.${reason ? ` Reason: ${reason}` : ''}`,
         'loading'
       );
     }
@@ -1487,7 +1924,7 @@ export async function handleStaticApiRequest<T>(
     if (!wr) throw new StaticAdapterError('Withdrawal request not found.', 404);
     const nextStatus = body.status as RequestStatus;
     const reason = String(body.reason || '').trim();
-    if ((nextStatus === 'on_hold' || nextStatus === 'rejected') && !reason) {
+    if ((nextStatus === 'on_hold' || nextStatus === 'rejected' || nextStatus === 'declined') && !reason) {
       throw new StaticAdapterError(`Please provide a reason for ${formatStatusLabel(nextStatus)}.`, 400);
     }
     wr.status = nextStatus;
@@ -1504,7 +1941,7 @@ export async function handleStaticApiRequest<T>(
       addNotification(
         store,
         wr.userId,
-        'Withdrawal Credited',
+        `${formatUsd(wr.amount)} Payout Credited`,
         `Your payout of ${formatUsd(wr.amount)} (${wr.reference}) via ${wr.payoutMethod} has been credited and verified.`,
         'withdrawal'
       );
@@ -1512,16 +1949,24 @@ export async function handleStaticApiRequest<T>(
       addNotification(
         store,
         wr.userId,
-        'Withdrawal Approval Recorded',
-        `Your withdrawal request ${wr.reference} (${formatUsd(wr.amount)}) has received Approval and is awaiting final release.`,
+        'Withdrawal Approved',
+        `Your withdrawal request ${wr.reference} (${formatUsd(wr.amount)}) has been approved and is awaiting final release.`,
+        'withdrawal'
+      );
+    } else if (nextStatus === 'declined') {
+      addNotification(
+        store,
+        wr.userId,
+        'Withdrawal Declined',
+        `Your withdrawal ${wr.reference} (${formatUsd(wr.amount)}) was declined and reserved funds were returned to your available balance. Reason: ${reason}`,
         'withdrawal'
       );
     } else if (nextStatus === 'rejected') {
       addNotification(
         store,
         wr.userId,
-        'Withdrawal Failed',
-        `Your withdrawal ${wr.reference} (${formatUsd(wr.amount)}) failed and reserved funds were returned to your available balance. Reason: ${reason}`,
+        'Withdrawal Rejected',
+        `Your withdrawal ${wr.reference} (${formatUsd(wr.amount)}) was rejected and reserved funds were returned to your available balance. Reason: ${reason}`,
         'withdrawal'
       );
     } else {
@@ -1803,6 +2248,70 @@ export async function handleStaticApiRequest<T>(
           clientEmail: u?.email,
         };
       }),
+    } as T;
+  }
+
+  if (method === 'GET' && cleanPath === '/api/admin/chats') {
+    return { threads: buildAdminChatThreads(store) } as T;
+  }
+
+  match = cleanPath.match(/^\/api\/admin\/chats\/(\d+)$/);
+  if (match && method === 'GET') {
+    const uid = Number(match[1]);
+    const u = store.users.find((x) => x.id === uid);
+    if (!u) throw new StaticAdapterError('Client not found.', 404);
+    for (const m of store.chatMessages) {
+      if (m.userId === uid) m.readByAdmin = true;
+    }
+    writeStore(store);
+    return {
+      client: toPublicUser(u),
+      messages: store.chatMessages.filter((m) => m.userId === uid),
+      threadState: getChatThreadState(store, uid),
+      threads: buildAdminChatThreads(store),
+    } as T;
+  }
+
+  match = cleanPath.match(/^\/api\/admin\/chats\/(\d+)\/reply$/);
+  if (match && method === 'POST') {
+    const uid = Number(match[1]);
+    const u = store.users.find((x) => x.id === uid);
+    if (!u) throw new StaticAdapterError('Client not found.', 404);
+    const message = String(body.message || '').trim();
+    if (!message) throw new StaticAdapterError('Reply message cannot be empty.', 400);
+    const now = new Date().toISOString();
+    for (const m of store.chatMessages) {
+      if (m.userId === uid) m.readByAdmin = true;
+    }
+    let thread = store.chatThreads.find((t) => t.userId === uid);
+    if (!thread) {
+      thread = { userId: uid, escalated: true, escalationReason: 'Connected with Human Support Agent', updatedAt: now };
+      store.chatThreads.push(thread);
+    } else {
+      thread.escalated = true;
+      thread.updatedAt = now;
+    }
+    store.chatMessages.push({
+      id: nextId(store),
+      userId: uid,
+      clientEmail: u.email,
+      senderRole: 'admin',
+      senderName: 'Human Support Agent',
+      message,
+      escalated: true,
+      readByAdmin: true,
+      readByClient: false,
+      createdAt: now,
+    });
+    addNotification(store, uid, 'Human Support Agent Replied', `Human Support Agent: ${message.slice(0, 180)}`, 'chat');
+    addAudit(store, adminSess.subjectEmail, 'ADMIN_CHAT_REPLY', uid, `Replied to ${u.fullName} in Live Chat`);
+    writeStore(store);
+    emitSyncEvent('client:sync');
+    emitSyncEvent('admin:sync');
+    return {
+      messages: store.chatMessages.filter((m) => m.userId === uid),
+      threadState: getChatThreadState(store, uid),
+      threads: buildAdminChatThreads(store),
     } as T;
   }
 

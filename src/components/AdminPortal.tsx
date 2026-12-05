@@ -14,6 +14,7 @@ import {
   CreditCard,
   DollarSign,
   Download,
+  Headphones,
   History,
   KeyRound,
   LayoutDashboard,
@@ -45,6 +46,8 @@ import type {
   AdminActivityLogRecord,
   AdminContactInquiryRecord,
   AdminOverviewStats,
+  ChatMessageRecord,
+  ChatThreadSummary,
   ClientUser,
   ClientWithBalances,
   DailyChartPoint,
@@ -82,6 +85,7 @@ type AdminSection =
   | 'transactions'
   | 'recovery'
   | 'demo'
+  | 'chat'
   | 'notifications'
   | 'management'
   | 'audit'
@@ -195,6 +199,21 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [feeSettings, setFeeSettings] = useState<PlatformFeeSettings | null>(null);
   const [feePayments, setFeePayments] = useState<WithdrawalFeePaymentRecord[]>([]);
   const [contactInquiries, setContactInquiries] = useState<AdminContactInquiryRecord[]>([]);
+  const [chatThreads, setChatThreads] = useState<ChatThreadSummary[]>([]);
+  const [activeChatUserId, setActiveChatUserId] = useState<number | null>(null);
+  const [activeChatClient, setActiveChatClient] = useState<ClientUser | null>(null);
+  const [activeChatMessages, setActiveChatMessages] = useState<ChatMessageRecord[]>([]);
+  const [activeChatThreadState, setActiveChatThreadState] = useState<{
+    escalated: boolean;
+    escalationReason: string | null;
+  } | null>(null);
+  const [chatThreadLoading, setChatThreadLoading] = useState(false);
+  const [chatReplyInput, setChatReplyInput] = useState('');
+  const [chatReplyBusy, setChatReplyBusy] = useState(false);
+  const [chatInboxOpen, setChatInboxOpen] = useState(false);
+  const [approvedAmounts, setApprovedAmounts] = useState<Record<number, string>>({});
+  const activeChatUserIdRef = useRef<number | null>(null);
+  const selectedClientIdRef = useRef<number | null>(null);
   const [securitySummary, setSecuritySummary] = useState<SecuritySummaryPayload | null>(null);
   const [auditLogs, setAuditLogs] = useState<AdminActivityLogRecord[]>([]);
   const [loadingData, setLoadingData] = useState(true);
@@ -308,6 +327,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         reference: string;
         clientName: string;
         amountCents: number;
+        approvedAmountUsd?: number;
       }
     | null
   >(null);
@@ -348,6 +368,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         feeSettings: PlatformFeeSettings;
         feePayments: WithdrawalFeePaymentRecord[];
         inquiries: AdminContactInquiryRecord[];
+        chatThreads?: ChatThreadSummary[];
       }>('/api/admin/bootstrap', { token });
 
       setOverview(boot.overview);
@@ -362,6 +383,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       setFeeSettings(boot.feeSettings);
       setFeePayments(boot.feePayments);
       setContactInquiries(boot.inquiries);
+      setChatThreads(boot.chatThreads || []);
       if (!feeFormInitializedRef.current && boot.feeSettings) {
         feeFormInitializedRef.current = true;
         setFeeUsdInput(String(Number((boot.feeSettings.withdrawalFeeCents / 100).toFixed(2))));
@@ -413,19 +435,83 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     }
   };
 
+  const loadChatThread = async (userId: number, silent = false) => {
+    setActiveChatUserId(userId);
+    activeChatUserIdRef.current = userId;
+    if (!silent) setChatThreadLoading(true);
+    try {
+      const res = await apiRequest<{
+        client: ClientUser;
+        messages: ChatMessageRecord[];
+        threadState: { escalated: boolean; escalationReason: string | null };
+        threads: ChatThreadSummary[];
+      }>(`/api/admin/chats/${userId}`, { token });
+      setActiveChatClient(res.client);
+      setActiveChatMessages(res.messages);
+      setActiveChatThreadState(res.threadState);
+      setChatThreads(res.threads);
+    } catch (err) {
+      if (!silent) {
+        setBannerError(err instanceof ApiError ? err.message : 'Unable to load client chat.');
+      }
+    } finally {
+      if (!silent) setChatThreadLoading(false);
+    }
+  };
+
+  const handleSendAdminChatReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeChatUserId || !chatReplyInput.trim()) return;
+    setChatReplyBusy(true);
+    setBannerError(null);
+    try {
+      const res = await apiRequest<{
+        messages: ChatMessageRecord[];
+        threadState: { escalated: boolean; escalationReason: string | null };
+        threads: ChatThreadSummary[];
+      }>(`/api/admin/chats/${activeChatUserId}/reply`, {
+        method: 'POST',
+        token,
+        body: { message: chatReplyInput.trim() },
+      });
+      setActiveChatMessages(res.messages);
+      setActiveChatThreadState(res.threadState);
+      setChatThreads(res.threads);
+      setChatReplyInput('');
+    } catch (err) {
+      setBannerError(err instanceof ApiError ? err.message : 'Unable to send reply.');
+    } finally {
+      setChatReplyBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    activeChatUserIdRef.current = activeChatUserId;
+  }, [activeChatUserId]);
+
+  useEffect(() => {
+    selectedClientIdRef.current = selectedClientId;
+  }, [selectedClientId]);
+
   useEffect(() => {
     void loadAllAdminData();
     const disconnect = connectRealtimeSocket(token, (eventName) => {
       if (eventName === 'admin:sync') {
         void loadAllAdminData();
-        if (selectedClientId) {
-          void loadClientDetail(selectedClientId);
+        if (selectedClientIdRef.current) {
+          void loadClientDetail(selectedClientIdRef.current);
+        }
+        if (activeChatUserIdRef.current) {
+          void loadChatThread(activeChatUserIdRef.current, true);
         }
       }
     });
     const pollTimer = window.setInterval(() => {
       if (isUsingServerlessBackend() && document.visibilityState === 'visible') {
         void loadAllAdminData();
+        if (activeChatUserIdRef.current) {
+          void loadChatThread(activeChatUserIdRef.current, true);
+        }
       }
     }, 20_000);
     return () => {
@@ -477,7 +563,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     kind: 'loading' | 'withdrawal',
     id: number,
     status: RequestStatus,
-    reason = ''
+    reason = '',
+    approvedAmount?: number
   ) => {
     setActionBusy(true);
     setBannerError(null);
@@ -489,7 +576,11 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       const res = await apiRequest<{ ok?: boolean; emailSentTo?: string | null }>(endpoint, {
         method: 'POST',
         token,
-        body: { status, reason },
+        body: {
+          status,
+          reason,
+          ...(kind === 'loading' && approvedAmount !== undefined ? { approvedAmount } : {}),
+        },
       });
       setStatusPrompt(null);
       setStatusReason('');
@@ -547,7 +638,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       kind: 'withdrawal',
       id: req.id,
       reference: req.reference,
-      targetStatus: req.status === 'on_hold' ? 'on_hold' : 'rejected',
+      targetStatus: req.status === 'on_hold' ? 'on_hold' : req.status === 'declined' ? 'declined' : 'rejected',
       clientName: req.clientName || 'Client',
     });
   };
@@ -558,21 +649,33 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     reference: string,
     targetStatus: RequestStatus,
     clientName: string,
-    amountCents?: number
+    amountCents?: number,
+    customApprovedUsd?: number
   ) => {
-    if (targetStatus === 'on_hold' || targetStatus === 'rejected') {
-      setStatusReason(targetStatus === 'rejected' ? FAILED_REASON_PRESETS[0] : '');
+    if (targetStatus === 'on_hold' || targetStatus === 'rejected' || targetStatus === 'declined') {
+      setStatusReason(
+        targetStatus === 'on_hold'
+          ? ON_HOLD_REASON_PRESETS[0]
+          : targetStatus === 'declined'
+            ? 'Fund request declined by administrator.'
+            : FAILED_REASON_PRESETS[0]
+      );
       setStatusPrompt({ kind, id, reference, targetStatus, clientName });
     } else if (kind === 'loading' && targetStatus === 'successful') {
+      const finalCents =
+        customApprovedUsd !== undefined && Number.isFinite(customApprovedUsd) && customApprovedUsd >= 1
+          ? Math.round(customApprovedUsd * 100)
+          : amountCents || 0;
       setCashCreditConfirm({
         mode: 'loading_request',
         id,
         reference,
         clientName,
-        amountCents: amountCents || 0,
+        amountCents: finalCents,
+        approvedAmountUsd: customApprovedUsd,
       });
     } else {
-      void executeStatusChange(kind, id, targetStatus);
+      void executeStatusChange(kind, id, targetStatus, '', customApprovedUsd);
     }
   };
 
@@ -769,8 +872,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         loadStatus === 'pending'
           ? `Loaded $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} as PENDING to ${res.client.fullName}'s ${label} (${res.reference}) via Cash loading.`
           : loadStatus === 'approved'
-            ? `Loaded $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} as APPROVAL to ${res.client.fullName}'s ${label} (${res.reference}) via Cash loading.`
-            : `Approved & written as Credited: $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} to ${res.client.fullName}'s ${label} (${res.reference}) via Cash loading. Notification sent to ${res.emailSentTo || res.client.email}.`
+            ? `Loaded $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} as APPROVED to ${res.client.fullName}'s ${label} (${res.reference}) via Cash loading.`
+            : `Approved & credited: $${parsedAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} has been credited to ${res.client.fullName}'s ${label} (${res.reference}). Notification sent to ${res.emailSentTo || res.client.email}.`
       );
       if (source === 'dashboard') {
         setDashLoadAmount('');
@@ -1104,10 +1207,23 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     [feePayments]
   );
 
+  const unreadChatCount = useMemo(
+    () => chatThreads.reduce((sum, t) => sum + (t.unreadCount || 0), 0),
+    [chatThreads]
+  );
+
+  const escalatedChatThreads = useMemo(
+    () => chatThreads.filter((t) => t.escalated || t.unreadCount > 0),
+    [chatThreads]
+  );
+
+  const adminAlertCount = unreadChatCount + pendingFeePaymentCount + pendingRecoveryCount;
+
   const sidebarItems: Array<{ id: AdminSection; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'clients', label: 'Clients', icon: Users },
-    { id: 'loading', label: 'Loading History', icon: PlusCircle },
+    { id: 'chat', label: 'Live Chat', icon: Headphones, badge: unreadChatCount },
+    { id: 'loading', label: 'Fund Requests', icon: PlusCircle },
     { id: 'withdrawals', label: 'Withdrawal Requests', icon: Download },
     { id: 'fees', label: 'Withdrawal Fees', icon: CreditCard, badge: pendingFeePaymentCount },
     { id: 'transactions', label: 'Transactions', icon: History },
@@ -1122,6 +1238,10 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const selectSection = (id: AdminSection) => {
     setSection(id);
     setMobileNavOpen(false);
+    setChatInboxOpen(false);
+    if (id === 'chat' && !activeChatUserId && chatThreads.length > 0) {
+      void loadChatThread(chatThreads[0].userId);
+    }
   };
 
   return (
@@ -1221,10 +1341,124 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0 relative">
             <span className="hidden sm:inline text-xs font-mono text-neutral-500 dark:text-[#A1A1A1]">
               Administrator
             </span>
+
+            {/* Admin Notification Box (Live Chat Escalations & Alerts) */}
+            <button
+              type="button"
+              onClick={() => setChatInboxOpen((prev) => !prev)}
+              className="relative p-2 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#A1A1A1] hover:text-neutral-950 dark:hover:text-white cursor-pointer"
+              aria-label="Admin Notification Box"
+              title="Live Chat & Admin Notification Box"
+            >
+              <Bell className="w-4 h-4" />
+              {adminAlertCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#00D632] text-black text-[10px] font-mono font-bold flex items-center justify-center shadow">
+                  {adminAlertCount}
+                </span>
+              )}
+            </button>
+
+            {chatInboxOpen && (
+              <div className="absolute right-0 top-12 w-80 sm:w-96 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] shadow-2xl z-40 overflow-hidden">
+                <div className="px-4 py-3 border-b border-neutral-200 dark:border-[#222222] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Headphones className="w-4 h-4 text-[#00D632]" />
+                    <span className="text-xs font-bold">Admin Notification Box</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setChatInboxOpen(false)}
+                    className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="max-h-80 overflow-y-auto divide-y divide-neutral-200 dark:divide-[#222222]">
+                  {escalatedChatThreads.length === 0 && pendingFeePaymentCount === 0 && pendingRecoveryCount === 0 ? (
+                    <div className="p-5 text-center text-xs text-neutral-500">
+                      No unread live chat escalations or pending alerts.
+                    </div>
+                  ) : (
+                    <>
+                      {escalatedChatThreads.map((t) => (
+                        <button
+                          key={`inbox-chat-${t.userId}`}
+                          type="button"
+                          onClick={() => {
+                            setChatInboxOpen(false);
+                            setSection('chat');
+                            void loadChatThread(t.userId);
+                          }}
+                          className="w-full p-3.5 text-left hover:bg-neutral-50 dark:hover:bg-[#151515] flex items-start justify-between gap-2.5 cursor-pointer"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-semibold truncate">{t.clientName}</span>
+                              {t.escalated && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-[#F5B942] text-[10px] font-semibold">
+                                  Human Needed
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1] truncate">
+                              {t.lastMessage}
+                            </p>
+                          </div>
+                          <div className="shrink-0 text-right space-y-1">
+                            {t.unreadCount > 0 && (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-[#00D632] text-black text-[10px] font-mono font-bold">
+                                {t.unreadCount} new
+                              </span>
+                            )}
+                            <p className="text-[10px] font-mono text-neutral-400">Reply →</p>
+                          </div>
+                        </button>
+                      ))}
+                      {pendingFeePaymentCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => selectSection('fees')}
+                          className="w-full p-3.5 text-left hover:bg-neutral-50 dark:hover:bg-[#151515] flex items-center justify-between text-xs cursor-pointer"
+                        >
+                          <span>Withdrawal Fee Submissions Pending</span>
+                          <span className="font-mono font-bold text-amber-600 dark:text-[#F5B942]">
+                            {pendingFeePaymentCount}
+                          </span>
+                        </button>
+                      )}
+                      {pendingRecoveryCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => selectSection('recovery')}
+                          className="w-full p-3.5 text-left hover:bg-neutral-50 dark:hover:bg-[#151515] flex items-center justify-between text-xs cursor-pointer"
+                        >
+                          <span>Password Recovery Requests Pending</span>
+                          <span className="font-mono font-bold text-amber-600 dark:text-[#F5B942]">
+                            {pendingRecoveryCount}
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <div className="px-4 py-2.5 border-t border-neutral-200 dark:border-[#222222] bg-neutral-50 dark:bg-[#121212]">
+                  <button
+                    type="button"
+                    onClick={() => selectSection('chat')}
+                    className="w-full text-center text-xs font-semibold text-[#009924] dark:text-[#00D632] hover:underline cursor-pointer"
+                  >
+                    Open Full Live Chat Inbox
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={onToggleTheme}
@@ -1518,7 +1752,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   className="w-full px-3 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs font-medium focus:outline-none focus:border-[#00D632]"
                                 >
                                   <option value="successful">Credited (Approve or Decline)</option>
-                                  <option value="approved">Approval</option>
+                                  <option value="approved">Approved</option>
                                   <option value="pending">Pending (Requires Withdrawal Fee)</option>
                                 </select>
                               </div>
@@ -1586,9 +1820,16 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       successful: 0,
                       on_hold: 0,
                       rejected: 0,
+                      declined: 0,
                     };
                     const totalRequests =
-                      sb.pending + sb.processing + (sb.approved || 0) + sb.successful + sb.on_hold + sb.rejected;
+                      sb.pending +
+                      sb.processing +
+                      (sb.approved || 0) +
+                      sb.successful +
+                      sb.on_hold +
+                      sb.rejected +
+                      (sb.declined || 0);
 
                     const siteBarMetrics = [
                       { key: 'clients', label: 'Clients', count: overview.stats.totalClients, color: '#00D632' },
@@ -1783,13 +2024,13 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                               Credited: <span className="text-[#009924] dark:text-[#00D632] font-bold">{sb.successful}</span>
                             </div>
                             <div className="font-mono text-neutral-600 dark:text-[#A1A1A1] text-center">
-                              Approval: <span className="text-emerald-500 font-bold">{sb.approved || 0}</span>
+                              Approved: <span className="text-[#009924] dark:text-[#00D632] font-bold">{sb.approved || 0}</span>
                             </div>
                             <div className="font-mono text-neutral-600 dark:text-[#A1A1A1] text-center">
                               Pending: <span className="text-amber-600 dark:text-[#F5B942] font-bold">{sb.pending}</span>
                             </div>
                             <div className="font-mono text-neutral-600 dark:text-[#A1A1A1] text-right">
-                              Hold/Fail: <span className="text-red-500 font-bold">{sb.on_hold + sb.rejected}</span>
+                              Hold/Decl: <span className="text-red-500 font-bold">{sb.on_hold + sb.rejected + (sb.declined || 0)}</span>
                             </div>
                           </div>
                         </div>
@@ -2151,12 +2392,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                 </motion.div>
               )}
 
-              {/* LOADING REQUESTS */}
+              {/* LOADING / FUND REQUESTS */}
               {section === 'loading' && (
                 <motion.div key="admin-loading" {...SLIDE_TRANSITION} className="space-y-5">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222]">
-                      {(['all', 'pending', 'processing', 'approved', 'successful', 'on_hold', 'rejected'] as const).map(
+                      {(['all', 'pending', 'processing', 'approved', 'successful', 'on_hold', 'declined', 'rejected'] as const).map(
                         (st) => (
                           <button
                             key={st}
@@ -2181,126 +2422,172 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                   <div className="space-y-3">
                     {filteredLoading.length === 0 ? (
                       <div className="rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-10 text-center text-sm text-neutral-500">
-                        No loading requests found.
+                        No fund loading requests found.
                       </div>
                     ) : (
-                      filteredLoading.map((req) => (
-                        <div
-                          key={req.id}
-                          className="rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                        >
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-3">
-                              <span className="text-lg font-bold font-mono tabular-nums">
-                                {formatCurrency(req.amount)}
-                              </span>
-                              <StatusBadge status={req.status} />
-                              <span className="text-xs font-mono text-neutral-500 dark:text-[#A1A1A1]">
-                                {req.reference}
-                              </span>
-                            </div>
-                            <p className="text-xs font-medium">
-                              {req.clientName} ({req.clientCode}) · {req.clientEmail} · {req.clientPhone}
-                            </p>
-                            <p className="text-xs text-neutral-500 dark:text-[#A1A1A1]">
-                              Submitted {formatDateTime(req.createdAt)}
-                              {req.cashTag ? ` · Tag: ${req.cashTag}` : ''}
-                              {req.paymentReference ? ` · Ref: ${req.paymentReference}` : ''}
-                            </p>
-                          </div>
+                      filteredLoading.map((req) => {
+                        const rawEdit = approvedAmounts[req.id] ?? (req.amount / 100).toFixed(2);
+                        const parsedApprovedUsd = Number(rawEdit);
+                        const validApprovedUsd =
+                          Number.isFinite(parsedApprovedUsd) && parsedApprovedUsd >= 1
+                            ? parsedApprovedUsd
+                            : undefined;
 
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => setInspectLoad(req)}
-                              className="px-3 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-xs font-medium cursor-pointer"
-                            >
-                              View Details
-                            </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() =>
-                                handleStatusButtonClick(
-                                  'loading',
-                                  req.id,
-                                  req.reference,
-                                  'processing',
-                                  req.clientName || 'Client'
-                                )
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 text-xs font-semibold cursor-pointer"
-                            >
-                              Processing
-                            </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() =>
-                                handleStatusButtonClick(
-                                  'loading',
-                                  req.id,
-                                  req.reference,
-                                  'approved',
-                                  req.clientName || 'Client'
-                                )
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-xs font-semibold cursor-pointer"
-                            >
-                              Approval
-                            </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() =>
-                                handleStatusButtonClick(
-                                  'loading',
-                                  req.id,
-                                  req.reference,
-                                  'successful',
-                                  req.clientName || 'Client',
-                                  req.amount
-                                )
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-semibold cursor-pointer"
-                            >
-                              Credited
-                            </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() =>
-                                handleStatusButtonClick(
-                                  'loading',
-                                  req.id,
-                                  req.reference,
-                                  'on_hold',
-                                  req.clientName || 'Client'
-                                )
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-orange-500/15 text-orange-600 dark:text-[#FF9800] text-xs font-semibold cursor-pointer"
-                            >
-                              On Hold
-                            </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() =>
-                                handleStatusButtonClick(
-                                  'loading',
-                                  req.id,
-                                  req.reference,
-                                  'rejected',
-                                  req.clientName || 'Client'
-                                )
-                              }
-                              className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
-                            >
-                              Failed
-                            </button>
+                        return (
+                          <div
+                            key={req.id}
+                            className="rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4"
+                          >
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-3">
+                                <span className="text-lg font-bold font-mono tabular-nums">
+                                  {formatCurrency(req.amount)}
+                                </span>
+                                <StatusBadge status={req.status} />
+                                <span className="text-xs font-mono text-neutral-500 dark:text-[#A1A1A1]">
+                                  {req.reference}
+                                </span>
+                              </div>
+                              <p className="text-xs font-medium">
+                                {req.clientName} ({req.clientCode}) · {req.clientEmail} · {req.clientPhone}
+                              </p>
+                              <p className="text-xs text-neutral-500 dark:text-[#A1A1A1]">
+                                Submitted {formatDateTime(req.createdAt)}
+                                {req.targetAccount
+                                  ? ` · Account: ${
+                                      req.targetAccount === 'dollar'
+                                        ? 'Dollar Account'
+                                        : req.targetAccount === 'bitcoin'
+                                          ? 'Bitcoin Wallet'
+                                          : 'Cash App'
+                                    }`
+                                  : ''}
+                                {req.cashTag ? ` · Tag: ${req.cashTag}` : ''}
+                                {req.paymentReference ? ` · Ref: ${req.paymentReference}` : ''}
+                              </p>
+                              {req.holdReason && (
+                                <p className="text-xs text-red-600 dark:text-[#FF4545] break-words">
+                                  Reason: {req.holdReason}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <div className="flex items-center gap-1.5 rounded-lg bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] px-2.5 py-1">
+                                <span className="text-[11px] text-neutral-500 dark:text-[#A1A1A1] whitespace-nowrap">
+                                  Approve $
+                                </span>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="0.01"
+                                  value={rawEdit}
+                                  onChange={(e) =>
+                                    setApprovedAmounts((prev) => ({
+                                      ...prev,
+                                      [req.id]: e.target.value,
+                                    }))
+                                  }
+                                  aria-label={`Custom approval amount for ${req.reference}`}
+                                  className="w-24 bg-transparent text-xs font-mono font-semibold text-neutral-900 dark:text-white focus:outline-none"
+                                />
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => setInspectLoad(req)}
+                                className="px-3 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-xs font-medium cursor-pointer"
+                              >
+                                View Details
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy || !validApprovedUsd}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'loading',
+                                    req.id,
+                                    req.reference,
+                                    'approved',
+                                    req.clientName || 'Client',
+                                    req.amount,
+                                    validApprovedUsd
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Approved
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy || !validApprovedUsd}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'loading',
+                                    req.id,
+                                    req.reference,
+                                    'successful',
+                                    req.clientName || 'Client',
+                                    req.amount,
+                                    validApprovedUsd
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-[#00D632] hover:bg-[#00B92B] text-black text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Credited
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'loading',
+                                    req.id,
+                                    req.reference,
+                                    'on_hold',
+                                    req.clientName || 'Client'
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-orange-500/15 text-orange-600 dark:text-[#FF9800] text-xs font-semibold cursor-pointer"
+                              >
+                                On Hold
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'loading',
+                                    req.id,
+                                    req.reference,
+                                    'declined',
+                                    req.clientName || 'Client'
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
+                              >
+                                Declined
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() =>
+                                  handleStatusButtonClick(
+                                    'loading',
+                                    req.id,
+                                    req.reference,
+                                    'rejected',
+                                    req.clientName || 'Client'
+                                  )
+                                }
+                                className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
+                              >
+                                Rejected
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </motion.div>
@@ -2340,7 +2627,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
 
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222]">
-                      {(['all', 'pending', 'processing', 'approved', 'successful', 'on_hold', 'rejected'] as const).map(
+                      {(['all', 'pending', 'processing', 'approved', 'successful', 'on_hold', 'declined', 'rejected'] as const).map(
                         (st) => (
                           <button
                             key={st}
@@ -2393,16 +2680,20 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             {req.holdReason ? (
                               <p
                                 className={`text-xs font-medium break-words ${
-                                  req.status === 'rejected'
+                                  req.status === 'rejected' || req.status === 'declined'
                                     ? 'text-red-600 dark:text-[#FF4545]'
                                     : 'text-orange-600 dark:text-[#FF9800]'
                                 }`}
                               >
-                                {req.status === 'rejected' ? 'Failed Reason: ' : 'Reason: '}
+                                {req.status === 'declined'
+                                  ? 'Declined Reason: '
+                                  : req.status === 'rejected'
+                                    ? 'Rejected Reason: '
+                                    : 'Reason: '}
                                 {req.holdReason}
                               </p>
                             ) : (
-                              (req.status === 'rejected' || req.status === 'on_hold') && (
+                              (req.status === 'rejected' || req.status === 'declined' || req.status === 'on_hold') && (
                                 <p className="text-xs text-red-500/80 italic">
                                   No reason added yet — click Add Reason.
                                 </p>
@@ -2418,7 +2709,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             >
                               View Details
                             </button>
-                            {(req.status === 'rejected' || req.status === 'on_hold') && (
+                            {(req.status === 'rejected' || req.status === 'declined' || req.status === 'on_hold') && (
                               <button
                                 type="button"
                                 disabled={actionBusy}
@@ -2457,9 +2748,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   req.clientName || 'Client'
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 text-xs font-semibold cursor-pointer"
+                              className="px-3 py-1.5 rounded-lg bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] text-xs font-semibold cursor-pointer"
                             >
-                              Approval
+                              Approved
                             </button>
                             <button
                               type="button"
@@ -2501,13 +2792,29 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                   'withdrawal',
                                   req.id,
                                   req.reference,
+                                  'declined',
+                                  req.clientName || 'Client'
+                                )
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
+                            >
+                              Declined
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() =>
+                                handleStatusButtonClick(
+                                  'withdrawal',
+                                  req.id,
+                                  req.reference,
                                   'rejected',
                                   req.clientName || 'Client'
                                 )
                               }
                               className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-600 dark:text-[#FF4545] text-xs font-semibold cursor-pointer"
                             >
-                              Failed
+                              Rejected
                             </button>
                           </div>
                         </div>
@@ -2854,11 +3161,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     >
                       <option value="all">All Statuses</option>
                       <option value="successful">Credited</option>
-                      <option value="approved">Approval</option>
+                      <option value="approved">Approved</option>
                       <option value="pending">Pending</option>
                       <option value="processing">Processing</option>
                       <option value="on_hold">On Hold</option>
-                      <option value="rejected">Failed</option>
+                      <option value="declined">Declined</option>
+                      <option value="rejected">Rejected</option>
                     </select>
                   </div>
 
@@ -3275,6 +3583,277 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             </div>
                           </div>
                         ))
+                      )}
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+
+              {/* ADMIN LIVE CHAT INBOX & HUMAN AGENT REPLIES */}
+              {section === 'chat' && (
+                <motion.div key="admin-chat" {...SLIDE_TRANSITION} className="space-y-5">
+                  <div className="rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-5 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] flex items-center justify-center shrink-0">
+                        <Headphones className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h2 className="font-display text-lg font-bold">Client Live Chat Support Inbox</h2>
+                        <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
+                          AI assists clients first and escalates here when a Human Support Agent is needed. Reply directly to any client below.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void loadAllAdminData();
+                        if (activeChatUserId) void loadChatThread(activeChatUserId, true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-xs font-semibold cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Refresh Chats</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                    {/* Left: Thread List */}
+                    <div className="lg:col-span-4 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] overflow-hidden">
+                      <div className="px-4 py-3 border-b border-neutral-200 dark:border-[#222222] flex items-center justify-between">
+                        <h3 className="font-display text-xs font-bold uppercase tracking-wider text-neutral-600 dark:text-[#A1A1A1]">
+                          Conversations ({chatThreads.length})
+                        </h3>
+                        {unreadChatCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-md bg-[#00D632] text-black text-[10px] font-mono font-bold">
+                            {unreadChatCount} unread
+                          </span>
+                        )}
+                      </div>
+                      <div className="max-h-[520px] overflow-y-auto divide-y divide-neutral-200 dark:divide-[#222222]">
+                        {chatThreads.length === 0 ? (
+                          <div className="p-8 text-center text-xs text-neutral-500">
+                            No client chat threads yet.
+                          </div>
+                        ) : (
+                          chatThreads.map((t) => {
+                            const selected = activeChatUserId === t.userId;
+                            return (
+                              <button
+                                key={t.userId}
+                                type="button"
+                                onClick={() => void loadChatThread(t.userId)}
+                                className={`w-full p-4 text-left transition-colors cursor-pointer ${
+                                  selected
+                                    ? 'bg-[#00D632]/12 border-l-2 border-l-[#00D632]'
+                                    : 'hover:bg-neutral-50 dark:hover:bg-[#151515]'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2.5">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    {t.clientAvatarUrl ? (
+                                      <img
+                                        src={t.clientAvatarUrl}
+                                        alt={t.clientName}
+                                        referrerPolicy="no-referrer"
+                                        className="w-8 h-8 rounded-full object-cover border border-[#00D632]/50 shrink-0"
+                                      />
+                                    ) : (
+                                      <div className="w-8 h-8 rounded-full bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] text-[10px] font-bold flex items-center justify-center shrink-0">
+                                        {t.clientName.slice(0, 2).toUpperCase()}
+                                      </div>
+                                    )}
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold truncate text-neutral-950 dark:text-white">
+                                        {t.clientName}
+                                      </p>
+                                      <p className="text-[10px] font-mono text-neutral-500 truncate">
+                                        {t.clientCode} · {t.clientEmail}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  {t.unreadCount > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-[#00D632] text-black text-[10px] font-mono font-bold shrink-0">
+                                      {t.unreadCount}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs text-neutral-600 dark:text-[#A1A1A1] truncate mt-1.5">
+                                  {t.lastMessage}
+                                </p>
+                                <div className="flex items-center justify-between gap-2 mt-2">
+                                  {t.escalated ? (
+                                    <span className="text-[10px] font-semibold text-amber-600 dark:text-[#F5B942]">
+                                      Human Agent Connected
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] text-neutral-500">Leo AI Active</span>
+                                  )}
+                                  <span className="text-[10px] font-mono text-neutral-400">
+                                    {formatDateTime(t.updatedAt)}
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right: Active Conversation */}
+                    <div className="lg:col-span-8 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] overflow-hidden flex flex-col min-h-[520px]">
+                      {!activeChatUserId ? (
+                        <div className="flex-1 flex flex-col items-center justify-center p-10 text-center space-y-2 text-neutral-500">
+                          <MessageSquare className="w-8 h-8 text-[#00D632]" />
+                          <p className="text-sm font-semibold text-neutral-800 dark:text-white">
+                            Select a client conversation
+                          </p>
+                          <p className="text-xs max-w-sm">
+                            Choose any client on the left or from the Notification Box to inspect Leo AI chat records and send a human reply.
+                          </p>
+                        </div>
+                      ) : chatThreadLoading ? (
+                        <div className="flex-1 flex items-center justify-center gap-2 text-xs text-neutral-500">
+                          <Loader2 className="w-4 h-4 animate-spin text-[#00D632]" />
+                          <span>Loading client messages...</span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="px-5 py-3.5 border-b border-neutral-200 dark:border-[#222222] flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              {activeChatClient?.avatarUrl ? (
+                                <img
+                                  src={activeChatClient.avatarUrl}
+                                  alt={activeChatClient.fullName}
+                                  referrerPolicy="no-referrer"
+                                  className="w-9 h-9 rounded-full object-cover border border-[#00D632]/60 shrink-0"
+                                />
+                              ) : (
+                                <div className="w-9 h-9 rounded-full bg-[#00D632]/15 text-[#009924] dark:text-[#00D632] text-xs font-bold flex items-center justify-center shrink-0">
+                                  {(activeChatClient?.fullName || 'CL').slice(0, 2).toUpperCase()}
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <h3 className="font-display text-sm font-bold truncate">
+                                    {activeChatClient?.fullName || `Client #${activeChatUserId}`}
+                                  </h3>
+                                  {activeChatThreadState?.escalated && (
+                                    <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-[#F5B942] text-[10px] font-semibold">
+                                      Escalated to Human
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1] truncate">
+                                  {activeChatClient?.clientCode} · Email Record: {activeChatClient?.email}
+                                  {activeChatThreadState?.escalationReason
+                                    ? ` · ${activeChatThreadState.escalationReason}`
+                                    : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void loadClientDetail(activeChatUserId)}
+                              className="px-3 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-xs font-medium cursor-pointer"
+                            >
+                              View Client Profile
+                            </button>
+                          </div>
+
+                          <div className="flex-1 p-5 space-y-3 overflow-y-auto max-h-[380px] bg-neutral-50/50 dark:bg-[#050505]">
+                            {activeChatMessages.length === 0 ? (
+                              <p className="text-xs text-neutral-500 text-center py-8">
+                                No messages in this thread yet. Send a greeting below to assist this client.
+                              </p>
+                            ) : (
+                              activeChatMessages.map((msg) => {
+                                const isAdminMsg = msg.senderRole === 'admin';
+                                const isAiMsg = msg.senderRole === 'ai';
+                                const isSystemMsg = msg.senderRole === 'system';
+                                if (isSystemMsg) {
+                                  return (
+                                    <div key={msg.id} className="text-center">
+                                      <span className="inline-block px-3 py-1 rounded-lg bg-amber-500/15 text-amber-700 dark:text-[#F5B942] text-[11px] font-medium">
+                                        {msg.message}
+                                      </span>
+                                    </div>
+                                  );
+                                }
+                                return (
+                                  <div
+                                    key={msg.id}
+                                    className={`flex items-end gap-2 ${isAdminMsg ? 'justify-end' : 'justify-start'}`}
+                                  >
+                                    {!isAdminMsg && (
+                                      isAiMsg ? (
+                                        <img
+                                          src="/src/assets/images/leo_ai_avatar_1796466418270.jpg"
+                                          alt="Leo"
+                                          referrerPolicy="no-referrer"
+                                          className="w-7 h-7 rounded-full object-cover border border-[#00D632] shrink-0"
+                                        />
+                                      ) : activeChatClient?.avatarUrl ? (
+                                        <img
+                                          src={activeChatClient.avatarUrl}
+                                          alt={activeChatClient.fullName}
+                                          referrerPolicy="no-referrer"
+                                          className="w-7 h-7 rounded-full object-cover border border-neutral-300 dark:border-[#333333] shrink-0"
+                                        />
+                                      ) : (
+                                        <div className="w-7 h-7 rounded-full bg-neutral-200 dark:bg-[#1E1E1E] text-[10px] font-bold flex items-center justify-center shrink-0">
+                                          {(activeChatClient?.fullName || 'CL').slice(0, 2).toUpperCase()}
+                                        </div>
+                                      )
+                                    )}
+                                    <div className={`flex flex-col max-w-[82%] ${isAdminMsg ? 'items-end' : 'items-start'}`}>
+                                      <span className="text-[10px] font-mono text-neutral-500 mb-1">
+                                        {isAiMsg ? 'Leo' : msg.senderName} · {formatDateTime(msg.createdAt)}
+                                      </span>
+                                      <div
+                                        className={`rounded-2xl px-4 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
+                                          isAdminMsg
+                                            ? 'bg-[#00D632] text-black font-medium'
+                                            : isAiMsg
+                                              ? 'bg-neutral-200/80 dark:bg-[#1B1B1B] text-neutral-900 dark:text-neutral-100 border border-neutral-300 dark:border-[#2A2A2A]'
+                                              : 'bg-white dark:bg-[#121212] text-neutral-950 dark:text-white border border-neutral-200 dark:border-[#222222]'
+                                        }`}
+                                      >
+                                        {msg.message}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+
+                          <form
+                            onSubmit={handleSendAdminChatReply}
+                            className="p-4 border-t border-neutral-200 dark:border-[#222222] flex items-center gap-2.5 bg-white dark:bg-[#0A0A0A]"
+                          >
+                            <input
+                              type="text"
+                              required
+                              value={chatReplyInput}
+                              onChange={(e) => setChatReplyInput(e.target.value)}
+                              placeholder="Write your human agent reply to this client..."
+                              className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-xs focus:outline-none focus:border-[#00D632]"
+                            />
+                            <button
+                              type="submit"
+                              disabled={chatReplyBusy || !chatReplyInput.trim()}
+                              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-xs disabled:opacity-50 cursor-pointer shrink-0"
+                            >
+                              {chatReplyBusy ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Send className="w-3.5 h-3.5" />
+                              )}
+                              <span>Send Reply</span>
+                            </button>
+                          </form>
+                        </>
                       )}
                     </div>
                   </div>
@@ -3993,7 +4572,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           className="px-3 py-2 rounded-lg bg-white dark:bg-[#0A0A0A] border border-neutral-300 dark:border-[#222222] text-xs"
                         >
                           <option value="successful">Credited (Approve or Decline)</option>
-                          <option value="approved">Approval</option>
+                          <option value="approved">Approved</option>
                           <option value="pending">Pending (Requires Fee)</option>
                         </select>
                         <input
@@ -4383,6 +4962,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                   <dd><StatusBadge status={inspectWithdrawal.status} /></dd>
                 </div>
                 {(inspectWithdrawal.status === 'rejected' ||
+                  inspectWithdrawal.status === 'declined' ||
                   inspectWithdrawal.status === 'on_hold' ||
                   inspectWithdrawal.holdReason) && (
                   <div className="pt-2 border-t border-neutral-200 dark:border-[#222222] space-y-2">
@@ -4404,7 +4984,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     <dd
                       className={
                         inspectWithdrawal.holdReason
-                          ? inspectWithdrawal.status === 'rejected'
+                          ? inspectWithdrawal.status === 'rejected' || inspectWithdrawal.status === 'declined'
                             ? 'text-red-600 dark:text-[#FF4545]'
                             : 'text-orange-600 dark:text-[#FF9800]'
                           : 'text-neutral-500 italic'
@@ -4516,12 +5096,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     if (current.mode === 'direct_load') {
                       setBannerError('Cash loading declined — deposit was not written as Credited.');
                     } else {
-                      setStatusReason(FAILED_REASON_PRESETS[0]);
+                      setStatusReason('Fund request declined by administrator.');
                       setStatusPrompt({
                         kind: 'loading',
                         id: current.id,
                         reference: current.reference,
-                        targetStatus: 'rejected',
+                        targetStatus: 'declined',
                         clientName: current.clientName,
                       });
                     }
@@ -4547,7 +5127,13 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                         current.source
                       );
                     } else {
-                      void executeStatusChange('loading', current.id, 'successful');
+                      void executeStatusChange(
+                        'loading',
+                        current.id,
+                        'successful',
+                        '',
+                        current.approvedAmountUsd
+                      );
                     }
                   }}
                   className="flex-1 py-2.5 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-xs cursor-pointer disabled:opacity-50"
@@ -4560,7 +5146,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
         )}
       </AnimatePresence>
 
-      {/* ON HOLD / FAILED REASON MODAL */}
+      {/* ON HOLD / DECLINED / REJECTED REASON MODAL */}
       <AnimatePresence>
         {statusPrompt && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
@@ -4574,22 +5160,24 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                 {statusPrompt.mode === 'edit_reason'
                   ? statusPrompt.targetStatus === 'on_hold'
                     ? 'Edit / Add On-Hold Reason'
-                    : 'Edit / Add Failed Withdrawal Reason'
+                    : `Edit / Add ${formatStatusLabel(statusPrompt.targetStatus)} Reason`
                   : statusPrompt.targetStatus === 'on_hold'
                     ? 'Place Request On Hold'
-                    : 'Mark Request Failed'}
+                    : statusPrompt.targetStatus === 'declined'
+                      ? 'Decline Request'
+                      : 'Reject Request'}
               </h3>
               <p className="text-xs text-neutral-600 dark:text-[#A1A1A1]">
-                Select or type the reason for {statusPrompt.clientName} ({statusPrompt.reference}). The client will see this reason in their withdrawal details and notifications.
+                Select or type the reason for {statusPrompt.clientName} ({statusPrompt.reference}). The client will see this reason in their account details and notifications.
               </p>
               <div className="space-y-1.5">
                 <p className="text-[11px] font-semibold text-neutral-500 dark:text-[#A1A1A1]">
                   Quick Reasons
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {(statusPrompt.targetStatus === 'rejected'
-                    ? FAILED_REASON_PRESETS
-                    : ON_HOLD_REASON_PRESETS
+                  {(statusPrompt.targetStatus === 'on_hold'
+                    ? ON_HOLD_REASON_PRESETS
+                    : FAILED_REASON_PRESETS
                   ).map((preset) => (
                     <button
                       key={preset}
@@ -4597,9 +5185,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                       onClick={() => setStatusReason(preset)}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer text-left ${
                         statusReason === preset
-                          ? statusPrompt.targetStatus === 'rejected'
-                            ? 'bg-red-500/15 border-red-500/40 text-red-600 dark:text-[#FF4545]'
-                            : 'bg-orange-500/15 border-orange-500/40 text-orange-600 dark:text-[#FF9800]'
+                          ? statusPrompt.targetStatus === 'on_hold'
+                            ? 'bg-orange-500/15 border-orange-500/40 text-orange-600 dark:text-[#FF9800]'
+                            : 'bg-red-500/15 border-red-500/40 text-red-600 dark:text-[#FF4545]'
                           : 'bg-neutral-50 dark:bg-[#151515] border-neutral-200 dark:border-[#222222] text-neutral-700 dark:text-[#D4D4D4] hover:border-[#00D632]/50'
                       }`}
                     >
@@ -4614,9 +5202,9 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                 value={statusReason}
                 onChange={(e) => setStatusReason(e.target.value)}
                 placeholder={
-                  statusPrompt.targetStatus === 'rejected'
-                    ? 'e.g. The cashtag is incorrect'
-                    : 'Enter clear explanation...'
+                  statusPrompt.targetStatus === 'on_hold'
+                    ? 'Enter clear explanation...'
+                    : 'e.g. Account verification or details incomplete'
                 }
                 className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm focus:outline-none focus:border-[#00D632]"
               />
@@ -4644,16 +5232,18 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                     }
                   }}
                   className={`flex-1 py-2.5 rounded-xl font-semibold text-xs disabled:opacity-50 cursor-pointer ${
-                    statusPrompt.targetStatus === 'rejected'
+                    statusPrompt.targetStatus === 'rejected' || statusPrompt.targetStatus === 'declined'
                       ? 'bg-red-600 hover:bg-red-700 text-white'
                       : 'bg-[#00D632] hover:bg-[#00B92B] text-black'
                   }`}
                 >
                   {statusPrompt.mode === 'edit_reason'
                     ? 'Save Reason'
-                    : statusPrompt.targetStatus === 'rejected'
-                      ? 'Confirm Failed'
-                      : 'Confirm On Hold'}
+                    : statusPrompt.targetStatus === 'declined'
+                      ? 'Confirm Declined'
+                      : statusPrompt.targetStatus === 'rejected'
+                        ? 'Confirm Rejected'
+                        : 'Confirm On Hold'}
                 </button>
               </div>
             </motion.div>

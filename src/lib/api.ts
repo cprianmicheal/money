@@ -8,6 +8,59 @@ export class ApiError extends Error {
   }
 }
 
+export class NetworkOfflineError extends Error {
+  constructor(message = 'Network connection unavailable. Showing your saved account data.') {
+    super(message);
+    this.name = 'NetworkOfflineError';
+  }
+}
+
+const OFFLINE_DASHBOARD_CACHE_KEY = 'cash_offline_dashboard_v1';
+const FIFTEEN_DAYS_MS = 15 * 24 * 60 * 60 * 1000;
+
+export function saveOfflineDashboardCache<T>(dashboard: T): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const safePayload = { ...((dashboard as Record<string, unknown>) || {}) };
+    delete safePayload.token;
+    window.localStorage.setItem(
+      OFFLINE_DASHBOARD_CACHE_KEY,
+      JSON.stringify({
+        expiresAt: Date.now() + FIFTEEN_DAYS_MS,
+        savedAt: new Date().toISOString(),
+        data: safePayload,
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadOfflineDashboardCache<T>(): { data: T; savedAt: string } | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_DASHBOARD_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { expiresAt?: number; savedAt?: string; data?: T };
+    if (!parsed || typeof parsed.expiresAt !== 'number' || parsed.expiresAt <= Date.now() || !parsed.data) {
+      window.localStorage.removeItem(OFFLINE_DASHBOARD_CACHE_KEY);
+      return null;
+    }
+    return { data: parsed.data, savedAt: parsed.savedAt || new Date().toISOString() };
+  } catch {
+    return null;
+  }
+}
+
+export function clearOfflineDashboardCache(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(OFFLINE_DASHBOARD_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 type BackendMode = 'unknown' | 'express' | 'static';
 let backendMode: BackendMode = 'unknown';
 let isServerlessBackend = false;
@@ -71,12 +124,17 @@ export async function apiRequest<T>(
     token?: string | null;
   } = {}
 ): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false && backendMode !== 'static') {
+    throw new NetworkOfflineError();
+  }
+
   if (backendMode === 'static' && path.startsWith('/api')) {
     return runStaticFallback<T>(path, options);
   }
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'CASH-Web',
   };
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -88,18 +146,24 @@ export async function apiRequest<T>(
   const fetchOpts: RequestInit = {
     method: options.method || 'GET',
     headers,
-    credentials: 'same-origin',
+    credentials: 'include',
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   };
 
   let response: Response;
   try {
     response = await fetch(resolveApiUrl(path), fetchOpts);
-  } catch (err) {
-    if (backendMode !== 'express' && path.startsWith('/api')) {
+  } catch {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new NetworkOfflineError();
+    }
+    if (backendMode === 'express') {
+      throw new NetworkOfflineError();
+    }
+    if (path.startsWith('/api')) {
       return runStaticFallback<T>(path, options);
     }
-    throw err;
+    throw new NetworkOfflineError();
   }
 
   let hasCashHeader = response.headers.get('X-Cash-Api') === '1';
@@ -145,8 +209,6 @@ export async function apiRequest<T>(
   if (isExpressJson) {
     backendMode = 'express';
   } else if (backendMode !== 'express' && path.startsWith('/api')) {
-    // Deployed without a live Express backend (static host, CDN 404 JSON/HTML, 405, 502, SPA rewrite):
-    // seamlessly run all auth, admin, and ledger operations locally with zero 404 errors.
     return runStaticFallback<T>(path, options);
   }
 

@@ -44,6 +44,7 @@ export function StatusBadge({ status }: StatusBadgeProps) {
         </span>
       );
     case 'rejected':
+    case 'declined':
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-600 dark:text-[#FF4545] whitespace-nowrap">
           <XCircle className="w-3.5 h-3.5 shrink-0" />

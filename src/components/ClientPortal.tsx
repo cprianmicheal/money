@@ -21,8 +21,10 @@ import {
   LayoutDashboard,
   Loader2,
   LogOut,
+  Mail,
   MapPin,
   Menu,
+  MessageSquare,
   Moon,
   Search,
   Send,
@@ -32,12 +34,14 @@ import {
   Upload,
   User,
   Wallet,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { findCountryByNameOrCode } from '../shared/countries';
 import { evaluatePasswordStrength } from '../shared/passwordPolicy';
 import type {
+  ChatMessageRecord,
   ClientUser,
   FeePaymentMethod,
   LoadingRequestRecord,
@@ -52,7 +56,14 @@ import type {
   WithdrawalFeePaymentRecord,
   WithdrawalRequestRecord,
 } from '../shared/types';
-import { apiRequest, ApiError, connectRealtimeSocket, isUsingServerlessBackend } from '../lib/api';
+import {
+  apiRequest,
+  ApiError,
+  connectRealtimeSocket,
+  isUsingServerlessBackend,
+  NetworkOfflineError,
+  saveOfflineDashboardCache,
+} from '../lib/api';
 import {
   formatCurrency,
   formatDate,
@@ -66,7 +77,17 @@ import { CountrySelect } from './CountrySelect';
 import { DemoActivityPopup } from './DemoActivityPopup';
 import { StatusBadge } from './StatusBadge';
 
-type ClientPage = 'dashboard' | 'load' | 'withdraw' | 'transactions' | 'notifications' | 'settings';
+type ClientPage =
+  | 'dashboard'
+  | 'load'
+  | 'withdraw'
+  | 'transactions'
+  | 'notifications'
+  | 'settings'
+  | 'request_funds'
+  | 'live_chat';
+
+const FUND_REQUEST_PRESETS = [2000, 3500, 5000, 7000, 10000, 15000, 20000, 25000, 30000];
 
 const GIFT_CARD_BRANDS = [
   'Apple Gift Card',
@@ -116,6 +137,8 @@ interface ClientDashboardData {
   notifications: NotificationRecord[];
   feeSettings?: PlatformFeeSettings;
   feePayments?: WithdrawalFeePaymentRecord[];
+  chatMessages?: ChatMessageRecord[];
+  chatState?: { escalated: boolean; escalationReason: string | null };
 }
 
 interface ClientPortalProps {
@@ -345,19 +368,70 @@ export function ClientPortal({
   const [avatarErr, setAvatarErr] = useState<string | null>(null);
   const [demoRefreshKey, setDemoRefreshKey] = useState(0);
 
+  // Offline status
+  const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
+
+  // Request Fund state
+  const [rfAmount, setRfAmount] = useState<number>(5000);
+  const [rfTargetAccount, setRfTargetAccount] = useState<PayoutAccountType>('dollar');
+  const [rfNote, setRfNote] = useState('');
+  const [rfSubmitting, setRfSubmitting] = useState(false);
+  const [rfMsg, setRfMsg] = useState<string | null>(null);
+  const [rfErr, setRfErr] = useState<string | null>(null);
+
+  // Live Chat state
+  const [chatMessages, setChatMessages] = useState<ChatMessageRecord[]>(initialData.chatMessages || []);
+  const [chatState, setChatState] = useState<{ escalated: boolean; escalationReason: string | null }>(
+    initialData.chatState || { escalated: false, escalationReason: null }
+  );
+  const [chatInput, setChatInput] = useState('');
+  const [chatSending, setChatSending] = useState(false);
+  const [chatErr, setChatErr] = useState<string | null>(null);
+  const [chatRecordSaving, setChatRecordSaving] = useState(false);
+  const [chatRecordMsg, setChatRecordMsg] = useState<string | null>(null);
+  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+
+  const applyDashboardUpdate = (next: ClientDashboardData) => {
+    setData(next);
+    if (next.chatMessages) setChatMessages(next.chatMessages);
+    if (next.chatState) setChatState(next.chatState);
+    saveOfflineDashboardCache(next);
+  };
+
   const refreshDashboard = async () => {
     try {
       const fresh = await apiRequest<ClientDashboardData>('/api/client/dashboard', { token });
-      setData(fresh);
+      applyDashboardUpdate(fresh);
+      setIsOffline(false);
       setSyncError(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onLogout();
+      } else if (err instanceof NetworkOfflineError) {
+        setIsOffline(true);
       } else {
         setSyncError('Unable to refresh dashboard data.');
       }
     }
   };
+
+  useEffect(() => {
+    saveOfflineDashboardCache(data);
+  }, [data]);
+
+  useEffect(() => {
+    const onOffline = () => setIsOffline(true);
+    const onOnline = () => {
+      setIsOffline(false);
+      void refreshDashboard();
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [token]);
 
   useEffect(() => {
     const disconnect = connectRealtimeSocket(token, (eventName) => {
@@ -367,16 +441,16 @@ export function ClientPortal({
       }
     });
     const pollTimer = window.setInterval(() => {
-      if (isUsingServerlessBackend() && document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && (isUsingServerlessBackend() || activePage === 'live_chat')) {
         void refreshDashboard();
         setDemoRefreshKey((prev) => prev + 1);
       }
-    }, 20_000);
+    }, activePage === 'live_chat' ? 8_000 : 20_000);
     return () => {
       disconnect();
       window.clearInterval(pollTimer);
     };
-  }, [token]);
+  }, [token, activePage]);
 
   useEffect(() => {
     setSettingsName(data.user.fullName);
@@ -782,6 +856,139 @@ export function ClientPortal({
     }
   };
 
+  const handleSubmitFundRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRfErr(null);
+    setRfMsg(null);
+    setRfSubmitting(true);
+    try {
+      const res = await apiRequest<{
+        loadingRequest: LoadingRequestRecord;
+        dashboard: ClientDashboardData;
+      }>('/api/client/loading-requests', {
+        method: 'POST',
+        token,
+        body: {
+          amount: rfAmount,
+          targetAccount: rfTargetAccount,
+          description: rfNote.trim(),
+        },
+      });
+      applyDashboardUpdate(res.dashboard);
+      setRfNote('');
+      setRfMsg(
+        `Fund request for $${rfAmount.toLocaleString('en-US')} (${res.loadingRequest.reference}) has been submitted for administrator approval.`
+      );
+    } catch (err) {
+      setRfErr(err instanceof ApiError || err instanceof NetworkOfflineError ? err.message : 'Unable to submit fund request.');
+    } finally {
+      setRfSubmitting(false);
+    }
+  };
+
+  const sendChatText = async (rawText: string) => {
+    const text = rawText.trim();
+    if (!text || chatSending) return;
+    setChatErr(null);
+    setChatRecordMsg(null);
+    setChatSending(true);
+    try {
+      const res = await apiRequest<{
+        messages: ChatMessageRecord[];
+        threadState: { escalated: boolean; escalationReason: string | null };
+      }>('/api/client/chat', {
+        method: 'POST',
+        token,
+        body: { message: text },
+      });
+      setChatMessages(res.messages);
+      setChatState(res.threadState);
+      setTimeout(() => chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    } catch (err) {
+      setChatInput(text);
+      setChatErr(err instanceof ApiError || err instanceof NetworkOfflineError ? err.message : 'Unable to send chat message.');
+    } finally {
+      setChatSending(false);
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text || chatSending) return;
+    setChatInput('');
+    await sendChatText(text);
+  };
+
+  const handleSaveChatRecordToEmail = async () => {
+    if (chatRecordSaving) return;
+    setChatErr(null);
+    setChatRecordMsg(null);
+    setChatRecordSaving(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        email: string;
+        emailDelivered: boolean;
+        messageCount: number;
+      }>('/api/client/chat/email-record', {
+        method: 'POST',
+        token,
+      });
+      setChatRecordMsg(
+        res.emailDelivered
+          ? `Conversation & account record (${res.messageCount} messages) emailed and saved to ${res.email}.`
+          : `Conversation & account record (${res.messageCount} messages) linked and saved under ${res.email}.`
+      );
+      void refreshDashboard();
+    } catch (err) {
+      setChatErr(err instanceof ApiError || err instanceof NetworkOfflineError ? err.message : 'Unable to save chat record.');
+    } finally {
+      setChatRecordSaving(false);
+    }
+  };
+
+  const handleEscalateChat = async () => {
+    setChatErr(null);
+    setChatSending(true);
+    try {
+      const res = await apiRequest<{
+        messages: ChatMessageRecord[];
+        threadState: { escalated: boolean; escalationReason: string | null };
+      }>('/api/client/chat/escalate', {
+        method: 'POST',
+        token,
+        body: { reason: 'Client requested to speak with a human agent' },
+      });
+      setChatMessages(res.messages);
+      setChatState(res.threadState);
+      setTimeout(() => chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    } catch (err) {
+      setChatErr(err instanceof ApiError || err instanceof NetworkOfflineError ? err.message : 'Unable to connect to a human agent.');
+    } finally {
+      setChatSending(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activePage === 'live_chat') {
+      void apiRequest<{
+        messages: ChatMessageRecord[];
+        threadState: { escalated: boolean; escalationReason: string | null };
+      }>('/api/client/chat', { token })
+        .then((res) => {
+          setChatMessages(res.messages);
+          setChatState(res.threadState);
+        })
+        .catch(() => {});
+    }
+  }, [activePage, token]);
+
+  const unreadChatCount = useMemo(
+    () => chatMessages.filter((m) => m.senderRole === 'admin' && !m.readByClient).length,
+    [chatMessages]
+  );
+
   const navItems: Array<{ id: ClientPage; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: 'Home', icon: Home },
     { id: 'transactions', label: 'History', icon: History },
@@ -789,6 +996,8 @@ export function ClientPortal({
     { id: 'withdraw', label: 'Withdraw', icon: Download },
     { id: 'notifications', label: 'Notifications', icon: Bell },
     { id: 'settings', label: 'Profile', icon: User },
+    { id: 'request_funds', label: 'Request Fund', icon: DollarSign },
+    { id: 'live_chat', label: 'Live Chat', icon: MessageSquare },
   ];
 
   const exchangeCountryObj = useMemo(
@@ -957,7 +1166,19 @@ export function ClientPortal({
           </div>
         )}
 
-        {syncError && (
+        {isOffline && (
+          <div className="mb-6 rounded-2xl p-3.5 bg-amber-500/12 border border-amber-500/40 text-xs text-amber-800 dark:text-[#F5B942] flex items-center justify-between gap-3">
+            <span className="flex items-center gap-2 font-medium">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              <span>Network connection lost — retaining your saved account balance and history offline. Updates will sync when back online.</span>
+            </span>
+            <button type="button" onClick={refreshDashboard} className="underline font-semibold shrink-0 cursor-pointer">
+              Retry
+            </button>
+          </div>
+        )}
+
+        {syncError && !isOffline && (
           <div className="mb-6 rounded-2xl p-3.5 bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-[#F5B942] flex items-center justify-between">
             <span>{syncError}</span>
             <button type="button" onClick={refreshDashboard} className="underline font-semibold cursor-pointer">
@@ -1776,11 +1997,7 @@ export function ClientPortal({
                             Withdrawal Fee Notice
                           </p>
                           <p className="text-xs sm:text-sm font-semibold text-white leading-relaxed">
-                            A withdrawal fee of{' '}
-                            <span className="inline-block px-1.5 py-0.5 rounded bg-[#00D632]/20 text-[#00D632] font-mono font-bold tabular-nums">
-                              {feeAmountText}
-                            </span>{' '}
-                            must be paid before the withdrawal can be processed.
+                            A withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment.
                           </p>
                         </div>
                       </div>
@@ -1864,11 +2081,7 @@ export function ClientPortal({
                         {req.status === 'pending' && (
                           <div className="rounded-xl p-3.5 bg-gradient-to-r from-[#06180B] via-[#0B2914] to-[#0F351A] border border-[#00D632]/65 text-white flex flex-wrap items-center justify-between gap-3 shadow-[0_0_20px_rgba(0,214,50,0.16)]">
                             <span className="text-xs font-medium leading-relaxed">
-                              A withdrawal fee of{' '}
-                              <span className="font-mono font-bold text-[#00D632] tabular-nums">
-                                {feeAmountText}
-                              </span>{' '}
-                              must be paid before the withdrawal can be processed.
+                              A withdrawal fee 250 dolar is required to facilitate the approval and releases of your pending payment.
                             </span>
                             <button
                               type="button"
@@ -1891,9 +2104,9 @@ export function ClientPortal({
                             On Hold: {req.holdReason || 'Placed on hold by administrator.'}
                           </div>
                         )}
-                        {req.status === 'rejected' && (
+                        {(req.status === 'rejected' || req.status === 'declined') && (
                           <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-[#FF4545]">
-                            Failed: {req.holdReason || 'Request failed.'} Reserved funds have been returned to your available balance. Verify your payout information before resubmitting.
+                            {req.status === 'declined' ? 'Declined' : 'Rejected'}: {req.holdReason || 'Request not accepted.'} Reserved funds have been returned to your available balance.
                           </div>
                         )}
                       </div>
@@ -1996,11 +2209,12 @@ export function ClientPortal({
                 >
                   <option value="all">All Statuses</option>
                   <option value="successful">Credited</option>
-                  <option value="approved">Approval</option>
+                  <option value="approved">Approved</option>
                   <option value="pending">Pending</option>
                   <option value="processing">Processing</option>
                   <option value="on_hold">On Hold</option>
-                  <option value="rejected">Failed</option>
+                  <option value="declined">Declined</option>
+                  <option value="rejected">Rejected</option>
                 </select>
 
                 <select
@@ -2814,8 +3028,411 @@ export function ClientPortal({
               </div>
             </motion.div>
           )}
+
+          {/* 7. REQUEST FUND */}
+          {activePage === 'request_funds' && (
+            <motion.div
+              key="client-request-funds"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.18 }}
+              className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start"
+            >
+              <form
+                onSubmit={handleSubmitFundRequest}
+                className="lg:col-span-6 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-5 sm:p-6 space-y-5"
+              >
+                <div>
+                  <h1 className="font-display text-xl font-bold">Request Fund</h1>
+                  <p className="text-xs text-neutral-600 dark:text-[#A1A1A1] mt-1">
+                    Select the fund amount you would like ready for withdrawal. An administrator can review and approve the amount for your account.
+                  </p>
+                </div>
+
+                {rfErr && (
+                  <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                    {rfErr}
+                  </div>
+                )}
+                {rfMsg && (
+                  <div className="rounded-xl p-3 bg-[#00D632]/15 border border-[#00D632]/40 text-xs text-[#009924] dark:text-[#00D632]">
+                    {rfMsg}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-2">
+                    Select Amount Ready for Withdrawal ($)
+                  </label>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {FUND_REQUEST_PRESETS.map((preset) => {
+                      const active = rfAmount === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setRfAmount(preset)}
+                          className={`py-3 px-2 rounded-xl border font-mono text-sm font-bold tabular-nums transition-all cursor-pointer ${
+                            active
+                              ? 'bg-[#00D632] text-black border-[#00D632] shadow-[0_0_18px_rgba(0,214,50,0.3)]'
+                              : 'bg-neutral-50 dark:bg-[#151515] border-neutral-200 dark:border-[#222222] text-neutral-900 dark:text-white hover:border-[#00D632]/60'
+                          }`}
+                        >
+                          ${preset.toLocaleString('en-US')}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
+                    Receiving Account
+                  </label>
+                  <select
+                    value={rfTargetAccount}
+                    onChange={(e) => setRfTargetAccount(e.target.value as PayoutAccountType)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
+                  >
+                    <option value="dollar">Dollar Account</option>
+                    <option value="transfer">Cash App</option>
+                    <option value="bitcoin">Bitcoin Account</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1] mb-1.5">
+                    Optional Note
+                  </label>
+                  <input
+                    type="text"
+                    value={rfNote}
+                    onChange={(e) => setRfNote(e.target.value)}
+                    placeholder="Optional purpose or payout note"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm focus:outline-none focus:border-[#00D632]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={rfSubmitting || data.user.accountStatus === 'suspended' || isOffline}
+                  className="w-full py-3 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-bold text-sm transition-colors disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {rfSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {rfSubmitting ? 'Submitting Request...' : `Request $${rfAmount.toLocaleString('en-US')}`}
+                  </span>
+                </button>
+              </form>
+
+              <div className="lg:col-span-6 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] overflow-hidden">
+                <div className="px-6 py-4 border-b border-neutral-200 dark:border-[#222222] flex items-center justify-between">
+                  <h2 className="font-display text-base font-semibold">Your Fund Requests</h2>
+                  <span className="text-xs font-mono text-neutral-500 dark:text-[#A1A1A1]">
+                    {data.loadingRequests.length} total
+                  </span>
+                </div>
+                {data.loadingRequests.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-neutral-500 dark:text-[#A1A1A1]">
+                    No fund requests submitted yet. Choose an amount on the left to submit a request.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-neutral-200 dark:divide-[#222222]">
+                    {data.loadingRequests.map((req) => (
+                      <div key={req.id} className="p-5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-base font-bold font-mono tabular-nums">
+                              {formatCurrency(req.amount)}
+                            </p>
+                            <p className="text-xs font-mono text-neutral-500 dark:text-[#A1A1A1]">
+                              {req.reference} · {formatTargetAccountLabel(req.targetAccount) || 'Dollar Account'} · {formatDateTime(req.createdAt)}
+                            </p>
+                          </div>
+                          <StatusBadge status={req.status} />
+                        </div>
+                        {req.status === 'approved' && (
+                          <div className="rounded-xl p-3 bg-[#00D632]/12 border border-[#00D632]/35 text-xs text-[#009924] dark:text-[#00D632] font-medium">
+                            Accepted &amp; Approved for {formatCurrency(req.amount)} — queued for final credit.
+                          </div>
+                        )}
+                        {req.status === 'successful' && (
+                          <div className="rounded-xl p-3 bg-[#00D632]/15 border border-[#00D632]/40 text-xs text-[#009924] dark:text-[#00D632] font-medium">
+                            {formatFeeWholeOrCents(req.amount)} has been credited to your account balance.
+                          </div>
+                        )}
+                        {(req.status === 'rejected' || req.status === 'declined') && (
+                          <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                            {req.status === 'declined' ? 'Declined' : 'Rejected'}: {req.holdReason || 'Request was not accepted by the administrator.'}
+                          </div>
+                        )}
+                        {req.status === 'on_hold' && (
+                          <div className="rounded-xl p-3 bg-orange-500/10 border border-orange-500/25 text-xs text-orange-700 dark:text-[#FF9800]">
+                            On Hold: {req.holdReason || 'Placed on hold by administrator.'}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          )}
+
+          {/* 8. LIVE CHAT (AI + HUMAN SUPPORT AGENT) */}
+          {activePage === 'live_chat' && (
+            <motion.div
+              key="client-live-chat"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.18 }}
+              className="max-w-3xl mx-auto rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] overflow-hidden shadow-xl flex flex-col h-[70vh] min-h-[460px]"
+            >
+              <div className="px-5 py-4 border-b border-neutral-200 dark:border-[#222222] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  {chatState.escalated ? (
+                    <div className="w-11 h-11 rounded-full bg-blue-600/15 border border-blue-500/40 flex items-center justify-center text-blue-500 shrink-0">
+                      <User className="w-5 h-5" />
+                    </div>
+                  ) : (
+                    <img
+                      src="/src/assets/images/leo_ai_avatar_1796466418270.jpg"
+                      alt="Leo AI Advisor"
+                      referrerPolicy="no-referrer"
+                      className="w-11 h-11 rounded-full object-cover border-2 border-[#00D632] shadow-sm shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <h1 className="font-display text-base font-bold truncate">
+                      {chatState.escalated ? 'Human Support Agent' : 'Leo · CASH Support Advisor'}
+                    </h1>
+                    <p className="text-xs text-neutral-500 dark:text-[#A1A1A1] truncate">
+                      {chatState.escalated
+                        ? `Connected to human support · Records saved to ${data.user.email}`
+                        : `Records connected to ${data.user.email} · Sensitive advisor & human transfer`}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={chatRecordSaving || isOffline}
+                    onClick={() => void handleSaveChatRecordToEmail()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] hover:border-[#00D632] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {chatRecordSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5 text-[#00D632]" />}
+                    <span>Save to Email</span>
+                  </button>
+                  {!chatState.escalated && (
+                    <button
+                      type="button"
+                      disabled={chatSending || isOffline}
+                      onClick={handleEscalateChat}
+                      className="px-3 py-1.5 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] hover:border-[#00D632] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Connect to Human Agent
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {chatRecordMsg && (
+                <div className="px-5 py-2.5 bg-[#00D632]/12 border-b border-[#00D632]/30 text-xs text-[#009924] dark:text-[#00D632] flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{chatRecordMsg}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setChatRecordMsg(null)}
+                    className="opacity-70 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto p-5 space-y-3.5 bg-neutral-50/60 dark:bg-black/40">
+                {chatMessages.length === 0 ? (
+                  <div className="flex items-start gap-2.5 max-w-md">
+                    <img
+                      src="/src/assets/images/leo_ai_avatar_1796466418270.jpg"
+                      alt="Leo"
+                      referrerPolicy="no-referrer"
+                      className="w-9 h-9 rounded-full object-cover border border-[#00D632] shrink-0 mt-0.5"
+                    />
+                    <div className="rounded-2xl rounded-tl-sm p-4 bg-white dark:bg-[#121212] border border-neutral-200 dark:border-[#222222] text-xs text-neutral-600 dark:text-[#A1A1A1] space-y-1.5">
+                      <p className="font-semibold text-neutral-900 dark:text-white flex items-center gap-1.5">
+                        <span>Leo</span>
+                        <span className="text-[10px] font-mono text-[#009924] dark:text-[#00D632]">
+                          · Linked to {data.user.email}
+                        </span>
+                      </p>
+                      <p className="leading-relaxed">
+                        Hello {data.user.fullName.split(' ')[0]}! I&apos;m Leo, your CASH advisor. Everything we talk about is saved to your email record ({data.user.email}). Ask me about your balance, Request Fund, or withdrawals — and let me know anytime if you&apos;re satisfied or need a human agent.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  chatMessages.map((msg) => {
+                    const isClient = msg.senderRole === 'client';
+                    const isAdmin = msg.senderRole === 'admin';
+                    const isSystem = msg.senderRole === 'system';
+                    if (isSystem) {
+                      return (
+                        <div key={msg.id} className="flex justify-center">
+                          <div className="max-w-md rounded-xl px-4 py-2 bg-amber-500/12 border border-amber-500/30 text-[11px] text-amber-700 dark:text-[#F5B942] text-center font-medium">
+                            {msg.message}
+                          </div>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div key={msg.id} className={`flex items-end gap-2.5 ${isClient ? 'justify-end' : 'justify-start'}`}>
+                        {!isClient && (
+                          isAdmin ? (
+                            <div className="w-8 h-8 rounded-full bg-blue-600 text-white flex items-center justify-center shrink-0 border border-blue-400">
+                              <User className="w-4 h-4" />
+                            </div>
+                          ) : (
+                            <img
+                              src="/src/assets/images/leo_ai_avatar_1796466418270.jpg"
+                              alt={msg.senderName || 'Leo'}
+                              referrerPolicy="no-referrer"
+                              className="w-8 h-8 rounded-full object-cover border border-[#00D632] shrink-0"
+                            />
+                          )
+                        )}
+                        <div
+                          className={`max-w-[78%] rounded-2xl px-4 py-2.5 text-xs space-y-1 ${
+                            isClient
+                              ? 'bg-[#00D632] text-black font-medium rounded-br-sm'
+                              : isAdmin
+                                ? 'bg-blue-600 text-white rounded-bl-sm'
+                                : 'bg-white dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-neutral-900 dark:text-neutral-100 rounded-bl-sm'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-3 text-[10px] opacity-80 font-mono">
+                            <span className="font-bold">{msg.senderRole === 'ai' ? 'Leo' : msg.senderName}</span>
+                            <span>{formatTime(msg.createdAt)}</span>
+                          </div>
+                          <p className="leading-relaxed whitespace-pre-wrap break-words">{msg.message}</p>
+                        </div>
+                        {isClient && (
+                          data.user.avatarUrl ? (
+                            <img
+                              src={data.user.avatarUrl}
+                              alt={data.user.fullName}
+                              referrerPolicy="no-referrer"
+                              className="w-8 h-8 rounded-full object-cover border border-[#00D632] shrink-0"
+                            />
+                          ) : (
+                            <div className="w-8 h-8 rounded-full bg-[#00D632]/20 border border-[#00D632]/50 text-[#009924] dark:text-[#00D632] text-[10px] font-bold flex items-center justify-center shrink-0">
+                              {getInitials(data.user.fullName)}
+                            </div>
+                          )
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={chatBottomRef} />
+              </div>
+
+              {!chatState.escalated && chatMessages.some((m) => m.senderRole === 'ai') && (
+                <div className="px-4 py-2 border-t border-neutral-200/70 dark:border-[#1E1E1E] bg-neutral-50/80 dark:bg-[#0D0D0D] flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">
+                    Are you satisfied with Leo&apos;s answer?
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={chatSending || isOffline}
+                      onClick={() => void sendChatText("Yes, I'm satisfied with your answer, Leo. Thank you!")}
+                      className="px-2.5 py-1 rounded-lg bg-[#00D632]/15 border border-[#00D632]/40 text-[11px] font-semibold text-[#009924] dark:text-[#00D632] hover:bg-[#00D632]/25 cursor-pointer disabled:opacity-50"
+                    >
+                      Yes, I&apos;m satisfied
+                    </button>
+                    <button
+                      type="button"
+                      disabled={chatSending || isOffline}
+                      onClick={handleEscalateChat}
+                      className="px-2.5 py-1 rounded-lg bg-neutral-200/70 dark:bg-[#1A1A1A] border border-neutral-300 dark:border-[#2C2C2C] text-[11px] font-semibold text-neutral-800 dark:text-neutral-200 hover:border-[#00D632] cursor-pointer disabled:opacity-50"
+                    >
+                      Still need help — Connect Human
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {chatErr && (
+                <div className="px-5 py-2.5 bg-red-500/10 border-t border-red-500/30 text-xs text-red-600 dark:text-[#FF4545] flex flex-wrap items-center justify-between gap-2">
+                  <span>{chatErr}</span>
+                  {!chatState.escalated && (
+                    <button
+                      type="button"
+                      onClick={handleEscalateChat}
+                      className="underline font-semibold cursor-pointer"
+                    >
+                      Connect to Human Agent
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <form
+                onSubmit={handleSendChat}
+                className="p-4 border-t border-neutral-200 dark:border-[#222222] bg-white dark:bg-[#0A0A0A] flex items-center gap-2.5"
+              >
+                <input
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  disabled={chatSending || data.user.accountStatus === 'suspended' || isOffline}
+                  placeholder={
+                    chatState.escalated
+                      ? 'Send a message to Human Support Agent...'
+                      : 'Ask Leo a question (saved to your email)...'
+                  }
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm focus:outline-none focus:border-[#00D632]"
+                />
+                <button
+                  type="submit"
+                  disabled={chatSending || !chatInput.trim() || data.user.accountStatus === 'suspended' || isOffline}
+                  className="px-4 py-2.5 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-bold text-xs sm:text-sm disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                >
+                  {chatSending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                  <span>Send</span>
+                </button>
+              </form>
+            </motion.div>
+          )}
         </AnimatePresence>
       </main>
+
+      {/* Floating Live Chat Shortcut */}
+      {activePage !== 'live_chat' && (
+        <button
+          type="button"
+          onClick={() => navigate('live_chat')}
+          className="fixed bottom-20 left-4 z-20 inline-flex items-center gap-2 pl-2 pr-4 py-2 rounded-2xl bg-[#0A0A0A] dark:bg-[#00D632] text-white dark:text-black border border-[#00D632]/50 shadow-2xl text-xs font-bold hover:scale-[1.02] transition-transform cursor-pointer"
+        >
+          <img
+            src="/src/assets/images/leo_ai_avatar_1796466418270.jpg"
+            alt="Leo"
+            referrerPolicy="no-referrer"
+            className="w-6 h-6 rounded-full object-cover border border-[#00D632] dark:border-black/40"
+          />
+          <span>{chatState.escalated ? 'Human Chat' : 'Chat with Leo'}</span>
+          {unreadChatCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full bg-red-500 text-white text-[10px] font-mono">
+              {unreadChatCount}
+            </span>
+          )}
+        </button>
+      )}
 
       {/* Post-Login Four-Icon Bottom Application Navigation Bar */}
       <nav

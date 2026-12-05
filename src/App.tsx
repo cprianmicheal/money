@@ -1,11 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence } from 'motion/react';
 import { AdminLoginModal } from './components/AdminLoginModal';
 import { AdminPortal } from './components/AdminPortal';
 import { ClientPortal } from './components/ClientPortal';
 import { CurrencySplashLoader } from './components/CurrencySplashLoader';
 import { LandingAuthPage, type ClientAuthPayload } from './components/LandingAuthPage';
-import { apiRequest } from './lib/api';
+import {
+  apiRequest,
+  clearOfflineDashboardCache,
+  loadOfflineDashboardCache,
+  NetworkOfflineError,
+  saveOfflineDashboardCache,
+} from './lib/api';
 
 type ThemeMode = 'dark' | 'light';
 
@@ -40,10 +46,43 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [adminModalOpen, setAdminModalOpen] = useState(() => isAdminUrlEntry());
   const [showSplash, setShowSplash] = useState(true);
+  const [sessionReady, setSessionReady] = useState(false);
 
-  // Auth tokens kept strictly in React memory (never localStorage/sessionStorage)
   const [clientSession, setClientSession] = useState<ClientAuthPayload | null>(null);
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
+
+  const restoreClientSession = useCallback(async () => {
+    try {
+      const payload = await apiRequest<ClientAuthPayload>('/api/auth/session');
+      setClientSession(payload);
+      saveOfflineDashboardCache(payload);
+    } catch (err) {
+      if (err instanceof NetworkOfflineError) {
+        const cached = loadOfflineDashboardCache<Omit<ClientAuthPayload, 'token'>>();
+        if (cached?.data?.user) {
+          setClientSession({ ...cached.data, token: '' });
+        }
+      }
+    } finally {
+      setSessionReady(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void restoreClientSession();
+  }, [restoreClientSession]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      if (clientSession && !clientSession.token) {
+        void restoreClientSession();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [clientSession, restoreClientSession]);
 
   useEffect(() => {
     const syncAdminFromUrl = () => {
@@ -73,10 +112,16 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
+  const handleClientAuthenticated = (payload: ClientAuthPayload) => {
+    saveOfflineDashboardCache(payload);
+    setClientSession(payload);
+  };
+
   const handleClientLogout = () => {
     if (clientSession) {
-      void apiRequest('/api/auth/logout', { method: 'POST', token: clientSession.token }).catch(() => {});
+      void apiRequest('/api/auth/logout', { method: 'POST', token: clientSession.token || undefined }).catch(() => {});
     }
+    clearOfflineDashboardCache();
     setClientSession(null);
   };
 
@@ -97,7 +142,9 @@ export default function App() {
   return (
     <>
       <AnimatePresence>
-        {showSplash && <CurrencySplashLoader onComplete={() => setShowSplash(false)} />}
+        {(showSplash || !sessionReady) && (
+          <CurrencySplashLoader onComplete={() => setShowSplash(false)} />
+        )}
       </AnimatePresence>
 
       {adminSession ? (
@@ -120,6 +167,10 @@ export default function App() {
                 loadingRequests: clientSession.loadingRequests,
                 withdrawalRequests: clientSession.withdrawalRequests,
                 notifications: clientSession.notifications,
+                feeSettings: clientSession.feeSettings,
+                feePayments: clientSession.feePayments,
+                chatMessages: clientSession.chatMessages,
+                chatState: clientSession.chatState,
               }}
               theme={theme}
               onToggleTheme={toggleTheme}
@@ -129,7 +180,7 @@ export default function App() {
             <LandingAuthPage
               theme={theme}
               onToggleTheme={toggleTheme}
-              onClientAuthenticated={(payload) => setClientSession(payload)}
+              onClientAuthenticated={handleClientAuthenticated}
             />
           )}
 
