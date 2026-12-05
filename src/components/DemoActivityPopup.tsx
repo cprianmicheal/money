@@ -285,6 +285,13 @@ export function DemoActivityPopup({
               src={activeDemo.avatarUrl}
               alt={activeDemo.clientName}
               referrerPolicy="no-referrer"
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (!img.dataset.fallbackApplied) {
+                  img.dataset.fallbackApplied = '1';
+                  img.src = AVATAR_POOL[0];
+                }
+              }}
               className="w-full h-full object-cover"
             />
           </div>

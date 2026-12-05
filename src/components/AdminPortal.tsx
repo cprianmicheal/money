@@ -72,6 +72,12 @@ import {
   formatStatusLabel,
   formatTransactionType,
 } from '../lib/format';
+import {
+  extractClipboardImageFile,
+  extractDroppedImageFile,
+  processDroppedUriToDataUrl,
+  processImageFileToDataUrl,
+} from '../lib/imageDrop';
 import { CountryFlag } from './CountryFlag';
 import { CountrySelect } from './CountrySelect';
 import { StatusBadge } from './StatusBadge';
@@ -113,34 +119,12 @@ const ON_HOLD_REASON_PRESETS = [
 ];
 
 async function resizeDemoAvatarToDataUrl(file: File): Promise<string> {
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-    throw new Error('Please choose a PNG, JPEG, or WebP image.');
-  }
-  if (file.size > 8 * 1024 * 1024) {
-    throw new Error('Image must be smaller than 8 MB.');
-  }
-  const url = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Unable to read selected image.'));
-      el.src = url;
-    });
-    const size = 256;
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Image processing is unavailable.');
-    const minSide = Math.min(img.naturalWidth, img.naturalHeight);
-    const sx = Math.max(0, Math.floor((img.naturalWidth - minSide) / 2));
-    const sy = Math.max(0, Math.floor((img.naturalHeight - minSide) / 2));
-    ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
-    return canvas.toDataURL('image/jpeg', 0.88);
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+  return processImageFileToDataUrl(file, {
+    mode: 'square',
+    maxDim: 256,
+    quality: 0.86,
+    maxBase64Bytes: 750_000,
+  });
 }
 
 interface AdminPortalProps {
@@ -248,6 +232,8 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [demoAvatarPreset, setDemoAvatarPreset] = useState(DEMO_PORTRAIT_PRESETS[0].url);
   const [demoAvatarDataUrl, setDemoAvatarDataUrl] = useState<string | null>(null);
   const [editingDemoId, setEditingDemoId] = useState<number | null>(null);
+  const [demoDragOver, setDemoDragOver] = useState(false);
+  const [brokenAvatars, setBrokenAvatars] = useState<Record<string, boolean>>({});
   const demoFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Filters
@@ -492,6 +478,18 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   useEffect(() => {
     selectedClientIdRef.current = selectedClientId;
   }, [selectedClientId]);
+
+  useEffect(() => {
+    const preventWindowDrop = (ev: DragEvent) => {
+      ev.preventDefault();
+    };
+    window.addEventListener('dragover', preventWindowDrop);
+    window.addEventListener('drop', preventWindowDrop);
+    return () => {
+      window.removeEventListener('dragover', preventWindowDrop);
+      window.removeEventListener('drop', preventWindowDrop);
+    };
+  }, []);
 
   useEffect(() => {
     void loadAllAdminData();
@@ -1080,15 +1078,53 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
     }
   };
 
+  const applyDemoImageFile = async (file: File) => {
+    try {
+      const dataUrl = await resizeDemoAvatarToDataUrl(file);
+      setDemoAvatarDataUrl(dataUrl);
+      setBannerError(null);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Invalid demo portrait image.');
+    }
+  };
+
   const handleDemoImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    await applyDemoImageFile(file);
+  };
+
+  const handleDemoImageDrop = async (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDemoDragOver(false);
+    const file = extractDroppedImageFile(e.dataTransfer);
+    if (file) {
+      await applyDemoImageFile(file);
+      return;
+    }
     try {
-      const dataUrl = await resizeDemoAvatarToDataUrl(file);
-      setDemoAvatarDataUrl(dataUrl);
+      const uriDataUrl = await processDroppedUriToDataUrl(e.dataTransfer, {
+        mode: 'square',
+        maxDim: 256,
+        quality: 0.86,
+      });
+      if (uriDataUrl) {
+        setDemoAvatarDataUrl(uriDataUrl);
+      } else {
+        setBannerError('Please drop a PNG, JPEG, or WebP portrait image.');
+      }
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Invalid demo portrait image.');
+      setBannerError(err instanceof Error ? err.message : 'Unable to process dropped portrait image.');
+    }
+  };
+
+  const handleDemoImagePaste = async (e: React.ClipboardEvent<HTMLElement>) => {
+    const file = extractClipboardImageFile(e.clipboardData);
+    if (file) {
+      e.preventDefault();
+      await applyDemoImageFile(file);
     }
   };
 
@@ -2064,10 +2100,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                               className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-neutral-50 dark:hover:bg-[#151515] cursor-pointer"
                             >
                               <div className="flex items-center gap-3 min-w-0">
-                                {c.avatarUrl ? (
+                                {c.avatarUrl && !brokenAvatars[c.avatarUrl] ? (
                                   <img
                                     src={c.avatarUrl}
                                     alt={c.fullName}
+                                    referrerPolicy="no-referrer"
+                                    onError={() => setBrokenAvatars((prev) => ({ ...prev, [c.avatarUrl!]: true }))}
                                     className="w-8 h-8 rounded-lg object-cover shrink-0 border border-neutral-200 dark:border-[#222222]"
                                   />
                                 ) : (
@@ -2242,10 +2280,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                 <tr key={c.id} className="hover:bg-neutral-50 dark:hover:bg-[#151515]">
                                   <td className="py-3.5 px-5">
                                     <div className="flex items-center gap-3">
-                                      {c.avatarUrl ? (
+                                      {c.avatarUrl && !brokenAvatars[c.avatarUrl] ? (
                                         <img
                                           src={c.avatarUrl}
                                           alt={c.fullName}
+                                          referrerPolicy="no-referrer"
+                                          onError={() => setBrokenAvatars((prev) => ({ ...prev, [c.avatarUrl!]: true }))}
                                           className="w-8 h-8 rounded-lg object-cover shrink-0 border border-neutral-200 dark:border-[#222222]"
                                         />
                                       ) : (
@@ -2326,10 +2366,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             <div key={c.id} className="p-4 space-y-3">
                               <div className="flex items-start justify-between gap-3">
                                 <div className="flex items-center gap-3 min-w-0">
-                                  {c.avatarUrl ? (
+                                  {c.avatarUrl && !brokenAvatars[c.avatarUrl] ? (
                                     <img
                                       src={c.avatarUrl}
                                       alt={c.fullName}
+                                      referrerPolicy="no-referrer"
+                                      onError={() => setBrokenAvatars((prev) => ({ ...prev, [c.avatarUrl!]: true }))}
                                       className="w-10 h-10 rounded-xl object-cover shrink-0 border border-neutral-200 dark:border-[#222222]"
                                     />
                                   ) : (
@@ -3428,10 +3470,39 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                         />
                       </div>
 
-                      <div className="space-y-2">
-                        <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1]">
-                          Client Portrait Icon
-                        </label>
+                      <div
+                        onDragEnter={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDemoDragOver(true);
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDemoDragOver(true);
+                        }}
+                        onDragLeave={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                          setDemoDragOver(false);
+                        }}
+                        onDrop={(e) => void handleDemoImageDrop(e)}
+                        onPaste={(e) => void handleDemoImagePaste(e)}
+                        className={`space-y-2 rounded-xl p-3 border-2 transition-all ${
+                          demoDragOver
+                            ? 'border-dashed border-[#00D632] bg-[#00D632]/10'
+                            : 'border-dashed border-neutral-300 dark:border-[#2A2A2A] bg-neutral-50/50 dark:bg-[#101010]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1]">
+                            Client Portrait Icon (Drop or Select)
+                          </label>
+                          <span className="text-[10px] font-mono text-[#009924] dark:text-[#00D632]">
+                            {demoDragOver ? 'Drop image now' : 'Drag & drop ready'}
+                          </span>
+                        </div>
                         <div className="flex flex-wrap items-center gap-2.5">
                           {DEMO_PORTRAIT_PRESETS.map((preset) => {
                             const selected = !demoAvatarDataUrl && demoAvatarPreset === preset.url;
@@ -3451,6 +3522,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                 <img
                                   src={preset.url}
                                   alt={preset.label}
+                                  referrerPolicy="no-referrer"
                                   className="w-11 h-11 rounded-lg object-cover"
                                 />
                               </button>
@@ -3460,7 +3532,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                           <input
                             ref={demoFileInputRef}
                             type="file"
-                            accept="image/png,image/jpeg,image/webp"
+                            accept="image/png,image/jpeg,image/webp,image/*"
                             onChange={handleDemoImagePick}
                             className="hidden"
                           />
@@ -3470,7 +3542,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             className="h-12 px-3 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-dashed border-neutral-300 dark:border-[#333333] text-xs font-medium inline-flex items-center gap-1.5 hover:border-[#00D632] cursor-pointer"
                           >
                             <Camera className="w-3.5 h-3.5 text-[#00D632]" />
-                            <span>{demoAvatarDataUrl ? 'Custom Selected' : 'Upload Photo'}</span>
+                            <span>{demoAvatarDataUrl ? 'Custom Selected' : 'Upload or Drop'}</span>
                           </button>
                         </div>
                         {demoAvatarDataUrl && (
@@ -3478,6 +3550,7 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                             <img
                               src={demoAvatarDataUrl}
                               alt="Uploaded demo client portrait"
+                              referrerPolicy="no-referrer"
                               className="w-10 h-10 rounded-lg object-cover border border-[#00D632]"
                             />
                             <button
@@ -3523,6 +3596,14 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                               <img
                                 src={item.avatarUrl}
                                 alt={item.clientName}
+                                referrerPolicy="no-referrer"
+                                onError={(e) => {
+                                  const img = e.currentTarget;
+                                  if (!img.dataset.fallbackApplied) {
+                                    img.dataset.fallbackApplied = '1';
+                                    img.src = DEMO_PORTRAIT_PRESETS[0].url;
+                                  }
+                                }}
                                 className="w-11 h-11 rounded-full object-cover border border-neutral-200 dark:border-[#2A2A2A] shrink-0"
                               />
                               <div className="min-w-0">
@@ -3651,11 +3732,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                               >
                                 <div className="flex items-start justify-between gap-2.5">
                                   <div className="flex items-center gap-2.5 min-w-0">
-                                    {t.clientAvatarUrl ? (
+                                    {t.clientAvatarUrl && !brokenAvatars[t.clientAvatarUrl] ? (
                                       <img
                                         src={t.clientAvatarUrl}
                                         alt={t.clientName}
                                         referrerPolicy="no-referrer"
+                                        onError={() => setBrokenAvatars((prev) => ({ ...prev, [t.clientAvatarUrl!]: true }))}
                                         className="w-8 h-8 rounded-full object-cover border border-[#00D632]/50 shrink-0"
                                       />
                                     ) : (
@@ -3721,11 +3803,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                         <>
                           <div className="px-5 py-3.5 border-b border-neutral-200 dark:border-[#222222] flex flex-wrap items-center justify-between gap-3">
                             <div className="flex items-center gap-3 min-w-0">
-                              {activeChatClient?.avatarUrl ? (
+                              {activeChatClient?.avatarUrl && !brokenAvatars[activeChatClient.avatarUrl] ? (
                                 <img
                                   src={activeChatClient.avatarUrl}
                                   alt={activeChatClient.fullName}
                                   referrerPolicy="no-referrer"
+                                  onError={() => setBrokenAvatars((prev) => ({ ...prev, [activeChatClient.avatarUrl!]: true }))}
                                   className="w-9 h-9 rounded-full object-cover border border-[#00D632]/60 shrink-0"
                                 />
                               ) : (
@@ -3793,11 +3876,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                                           referrerPolicy="no-referrer"
                                           className="w-7 h-7 rounded-full object-cover border border-[#00D632] shrink-0"
                                         />
-                                      ) : activeChatClient?.avatarUrl ? (
+                                      ) : activeChatClient?.avatarUrl && !brokenAvatars[activeChatClient.avatarUrl] ? (
                                         <img
                                           src={activeChatClient.avatarUrl}
                                           alt={activeChatClient.fullName}
                                           referrerPolicy="no-referrer"
+                                          onError={() => setBrokenAvatars((prev) => ({ ...prev, [activeChatClient.avatarUrl!]: true }))}
                                           className="w-7 h-7 rounded-full object-cover border border-neutral-300 dark:border-[#333333] shrink-0"
                                         />
                                       ) : (
@@ -4331,10 +4415,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                 <>
                   <div className="flex items-start justify-between gap-3 border-b border-neutral-200 dark:border-[#222222] pb-4">
                     <div className="flex items-start sm:items-center gap-3.5 min-w-0 flex-1">
-                      {clientDetail.client.avatarUrl ? (
+                      {clientDetail.client.avatarUrl && !brokenAvatars[clientDetail.client.avatarUrl] ? (
                         <img
                           src={clientDetail.client.avatarUrl}
                           alt={clientDetail.client.fullName}
+                          referrerPolicy="no-referrer"
+                          onError={() => setBrokenAvatars((prev) => ({ ...prev, [clientDetail.client.avatarUrl!]: true }))}
                           className="w-12 h-12 rounded-xl object-cover shrink-0 border border-neutral-200 dark:border-[#222222]"
                         />
                       ) : (

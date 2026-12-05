@@ -176,7 +176,7 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '4mb' }));
 
 const isServerlessRuntime = Boolean(
   process.env.VERCEL || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
@@ -1591,27 +1591,17 @@ function removeAvatarFileIfLocal(avatarUrl: string | null) {
   }
 }
 
-function saveValidatedAvatarDataUrl(imageDataUrl: string, prefix: string): string | null {
-  const match = imageDataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+function saveValidatedAvatarDataUrl(imageDataUrl: string, _prefix: string): string | null {
+  const match = imageDataUrl.trim().match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
   if (!match) return null;
 
-  const subtype = match[1];
+  const subtype = match[1] === 'jpg' ? 'jpeg' : match[1];
   const buffer = Buffer.from(match[2], 'base64');
   if (buffer.length > 1_200_000 || !verifyImageMagicBytes(buffer, subtype)) {
     return null;
   }
 
-  const ext = subtype === 'jpeg' ? 'jpg' : subtype;
-  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '');
-  const filename = `avatar-${safePrefix}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
-  const targetPath = path.resolve(AVATARS_DIR, filename);
-
-  if (!targetPath.startsWith(AVATARS_DIR + path.sep)) {
-    return null;
-  }
-
-  fs.writeFileSync(targetPath, buffer);
-  return `/api/avatars/${filename}`;
+  return `data:image/${subtype};base64,${match[2]}`;
 }
 
 app.post('/api/client/avatar', requireClient, requireActiveClient, (req: AuthedClientRequest, res) => {
@@ -3510,7 +3500,9 @@ app.post('/api/admin/demo-activities', requireAdmin, mutationLimiter, (req: Auth
     resolvedAvatar = saved;
   } else if (
     parsed.data.avatarUrl &&
-    (parsed.data.avatarUrl.startsWith('/src/assets/images/') || parsed.data.avatarUrl.startsWith('/api/avatars/'))
+    (parsed.data.avatarUrl.startsWith('/src/assets/images/') ||
+      parsed.data.avatarUrl.startsWith('/api/avatars/') ||
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(parsed.data.avatarUrl))
   ) {
     resolvedAvatar = parsed.data.avatarUrl;
   }
@@ -3565,7 +3557,9 @@ app.patch('/api/admin/demo-activities/:id', requireAdmin, mutationLimiter, (req:
     nextAvatar = saved;
   } else if (
     parsed.data.avatarUrl &&
-    (parsed.data.avatarUrl.startsWith('/src/assets/images/') || parsed.data.avatarUrl.startsWith('/api/avatars/'))
+    (parsed.data.avatarUrl.startsWith('/src/assets/images/') ||
+      parsed.data.avatarUrl.startsWith('/api/avatars/') ||
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(parsed.data.avatarUrl))
   ) {
     nextAvatar = parsed.data.avatarUrl;
   }

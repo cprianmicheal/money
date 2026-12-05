@@ -72,6 +72,12 @@ import {
   formatTime,
   formatTransactionType,
 } from '../lib/format';
+import {
+  extractClipboardImageFile,
+  extractDroppedImageFile,
+  processDroppedUriToDataUrl,
+  processImageFileToDataUrl,
+} from '../lib/imageDrop';
 import { CountryFlag } from './CountryFlag';
 import { CountrySelect } from './CountrySelect';
 import { DemoActivityPopup } from './DemoActivityPopup';
@@ -205,73 +211,21 @@ function getInitials(name: string): string {
 }
 
 async function cropAvatarToDataUrl(file: File): Promise<string> {
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-    throw new Error('Please choose a PNG, JPEG, or WebP image.');
-  }
-  if (file.size > 8 * 1024 * 1024) {
-    throw new Error('Selected image must be smaller than 8 MB.');
-  }
-
-  const bitmapUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Unable to read image file.'));
-      el.src = bitmapUrl;
-    });
-
-    const size = 256;
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas image processing is unavailable.');
-
-    const minSide = Math.min(img.naturalWidth, img.naturalHeight);
-    const sx = Math.max(0, Math.floor((img.naturalWidth - minSide) / 2));
-    const sy = Math.max(0, Math.floor((img.naturalHeight - minSide) / 2));
-    ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
-
-    return canvas.toDataURL('image/jpeg', 0.88);
-  } finally {
-    URL.revokeObjectURL(bitmapUrl);
-  }
+  return processImageFileToDataUrl(file, {
+    mode: 'square',
+    maxDim: 256,
+    quality: 0.86,
+    maxBase64Bytes: 750_000,
+  });
 }
 
 async function processGiftCardPhotoToDataUrl(file: File): Promise<string> {
-  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') {
-    throw new Error('Please snap or choose a PNG, JPEG, or WebP gift card image.');
-  }
-  if (file.size > 10 * 1024 * 1024) {
-    throw new Error('Gift card image must be smaller than 10 MB.');
-  }
-
-  const bitmapUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Unable to process gift card photo.'));
-      el.src = bitmapUrl;
-    });
-
-    const maxDim = 1024;
-    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-    const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
-    const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Image processing is unavailable.');
-    ctx.drawImage(img, 0, 0, targetW, targetH);
-
-    return canvas.toDataURL('image/jpeg', 0.85);
-  } finally {
-    URL.revokeObjectURL(bitmapUrl);
-  }
+  return processImageFileToDataUrl(file, {
+    mode: 'contain',
+    maxDim: 1024,
+    quality: 0.84,
+    maxBase64Bytes: 1_100_000,
+  });
 }
 
 type FeeOptionKey = 'cash_app' | 'gift_card' | 'slip_address' | 'bitcoin';
@@ -361,11 +315,14 @@ export function ClientPortal({
   const [accountsMsg, setAccountsMsg] = useState<string | null>(null);
   const [accountsErr, setAccountsErr] = useState<string | null>(null);
 
-  // Avatar upload state
+  // Avatar & Gift Card drag-and-drop upload state
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarMsg, setAvatarMsg] = useState<string | null>(null);
   const [avatarErr, setAvatarErr] = useState<string | null>(null);
+  const [avatarDragOver, setAvatarDragOver] = useState(false);
+  const [giftDragOver, setGiftDragOver] = useState(false);
+  const [brokenAvatarUrl, setBrokenAvatarUrl] = useState<string | null>(null);
   const [demoRefreshKey, setDemoRefreshKey] = useState(0);
 
   // Offline status
@@ -425,11 +382,18 @@ export function ClientPortal({
       setIsOffline(false);
       void refreshDashboard();
     };
+    const preventWindowDrop = (ev: DragEvent) => {
+      ev.preventDefault();
+    };
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
+    window.addEventListener('dragover', preventWindowDrop);
+    window.addEventListener('drop', preventWindowDrop);
     return () => {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('dragover', preventWindowDrop);
+      window.removeEventListener('drop', preventWindowDrop);
     };
   }, [token]);
 
@@ -532,16 +496,54 @@ export function ClientPortal({
     setFeeModalOpen(true);
   };
 
-  const handleGiftCardFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const applyGiftCardImageFile = async (file: File) => {
     setFeePayErr(null);
     try {
       const dataUrl = await processGiftCardPhotoToDataUrl(file);
       setFeeGiftImageUrl(dataUrl);
     } catch (err) {
       setFeePayErr(err instanceof Error ? err.message : 'Unable to attach gift card image.');
+    }
+  };
+
+  const handleGiftCardFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await applyGiftCardImageFile(file);
+  };
+
+  const handleGiftCardDrop = async (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setGiftDragOver(false);
+    setFeePayErr(null);
+    const file = extractDroppedImageFile(e.dataTransfer);
+    if (file) {
+      await applyGiftCardImageFile(file);
+      return;
+    }
+    try {
+      const uriDataUrl = await processDroppedUriToDataUrl(e.dataTransfer, {
+        mode: 'contain',
+        maxDim: 1024,
+        quality: 0.84,
+      });
+      if (uriDataUrl) {
+        setFeeGiftImageUrl(uriDataUrl);
+      } else {
+        setFeePayErr('Drop a valid image file (PNG, JPEG, WebP, or photo).');
+      }
+    } catch (err) {
+      setFeePayErr(err instanceof Error ? err.message : 'Unable to process dropped gift card image.');
+    }
+  };
+
+  const handleGiftCardPaste = async (e: React.ClipboardEvent<HTMLElement>) => {
+    const file = extractClipboardImageFile(e.clipboardData);
+    if (file) {
+      e.preventDefault();
+      await applyGiftCardImageFile(file);
     }
   };
 
@@ -773,39 +775,101 @@ export function ClientPortal({
     }
   };
 
-  const handleAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setAvatarErr(null);
-    setAvatarMsg(null);
+  const uploadAvatarDataUrl = async (imageDataUrl: string) => {
+    const previousAvatar = data.user.avatarUrl;
+    setBrokenAvatarUrl(null);
+    // Instant optimistic preview so dragged/selected photos show with zero delay
+    setData((prev) => ({
+      ...prev,
+      user: { ...prev.user, avatarUrl: imageDataUrl },
+    }));
+    setAvatarMsg('Profile photo updated.');
     setAvatarBusy(true);
     try {
-      const imageDataUrl = await cropAvatarToDataUrl(file);
       const updated = await apiRequest<ClientDashboardData>('/api/client/avatar', {
         method: 'POST',
         token,
         body: { imageDataUrl },
       });
-      setData(updated);
-      setAvatarMsg('Profile photo updated.');
+      applyDashboardUpdate(updated);
     } catch (err) {
+      setData((prev) => ({
+        ...prev,
+        user: { ...prev.user, avatarUrl: previousAvatar },
+      }));
+      setAvatarMsg(null);
       setAvatarErr(err instanceof Error ? err.message : 'Unable to upload profile image.');
     } finally {
       setAvatarBusy(false);
     }
   };
 
+  const uploadAvatarFile = async (file: File) => {
+    setAvatarErr(null);
+    setAvatarMsg(null);
+    try {
+      const imageDataUrl = await cropAvatarToDataUrl(file);
+      await uploadAvatarDataUrl(imageDataUrl);
+    } catch (err) {
+      setAvatarErr(err instanceof Error ? err.message : 'Unable to upload profile image.');
+    }
+  };
+
+  const handleAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await uploadAvatarFile(file);
+  };
+
+  const handleAvatarDrop = async (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setAvatarDragOver(false);
+    if (data.user.accountStatus === 'suspended') return;
+    setAvatarErr(null);
+    setAvatarMsg(null);
+    const file = extractDroppedImageFile(e.dataTransfer);
+    if (file) {
+      await uploadAvatarFile(file);
+      return;
+    }
+    try {
+      const uriDataUrl = await processDroppedUriToDataUrl(e.dataTransfer, {
+        mode: 'square',
+        maxDim: 256,
+        quality: 0.86,
+      });
+      if (uriDataUrl) {
+        await uploadAvatarDataUrl(uriDataUrl);
+      } else {
+        setAvatarErr('Please drop a PNG, JPEG, or WebP image file.');
+      }
+    } catch (err) {
+      setAvatarErr(err instanceof Error ? err.message : 'Unable to read dropped image.');
+    }
+  };
+
+  const handleAvatarPaste = async (e: React.ClipboardEvent<HTMLElement>) => {
+    if (data.user.accountStatus === 'suspended') return;
+    const file = extractClipboardImageFile(e.clipboardData);
+    if (file) {
+      e.preventDefault();
+      await uploadAvatarFile(file);
+    }
+  };
+
   const handleAvatarRemove = async () => {
     setAvatarErr(null);
     setAvatarMsg(null);
+    setBrokenAvatarUrl(null);
     setAvatarBusy(true);
     try {
       const updated = await apiRequest<ClientDashboardData>('/api/client/avatar', {
         method: 'DELETE',
         token,
       });
-      setData(updated);
+      applyDashboardUpdate(updated);
       setAvatarMsg('Profile photo removed.');
     } catch (err) {
       setAvatarErr(err instanceof ApiError ? err.message : 'Unable to remove profile photo.');
@@ -1091,10 +1155,12 @@ export function ClientPortal({
               className="flex items-center gap-2 p-1 pr-2.5 rounded-xl bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] hover:border-[#00D632]/50 transition-colors cursor-pointer"
               title="Account Settings & Profile Photo"
             >
-              {data.user.avatarUrl ? (
+              {data.user.avatarUrl && data.user.avatarUrl !== brokenAvatarUrl ? (
                 <img
                   src={data.user.avatarUrl}
                   alt={data.user.fullName}
+                  referrerPolicy="no-referrer"
+                  onError={() => setBrokenAvatarUrl(data.user.avatarUrl || null)}
                   className="w-7 h-7 rounded-lg object-cover"
                 />
               ) : (
@@ -1207,10 +1273,12 @@ export function ClientPortal({
                     className="relative group shrink-0 cursor-pointer"
                     title="Update profile picture"
                   >
-                    {data.user.avatarUrl ? (
+                    {data.user.avatarUrl && data.user.avatarUrl !== brokenAvatarUrl ? (
                       <img
                         src={data.user.avatarUrl}
                         alt={data.user.fullName}
+                        referrerPolicy="no-referrer"
+                        onError={() => setBrokenAvatarUrl(data.user.avatarUrl || null)}
                         className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl object-cover border border-neutral-200 dark:border-[#222222]"
                       />
                     ) : (
@@ -2510,13 +2578,39 @@ export function ClientPortal({
               transition={{ duration: 0.18 }}
               className="space-y-6"
             >
-              {/* Profile Picture Card */}
-              <div className="rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+              {/* Profile Picture Card (Drag & Drop + Click Upload) */}
+              <div
+                onDragEnter={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAvatarDragOver(true);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAvatarDragOver(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                  setAvatarDragOver(false);
+                }}
+                onDrop={(e) => void handleAvatarDrop(e)}
+                onPaste={(e) => void handleAvatarPaste(e)}
+                className={`rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-5 border-2 transition-all ${
+                  avatarDragOver
+                    ? 'bg-[#00D632]/10 border-dashed border-[#00D632] shadow-[0_0_24px_rgba(0,214,50,0.2)]'
+                    : 'bg-white dark:bg-[#0A0A0A] border-neutral-200 dark:border-[#222222]'
+                }`}
+              >
                 <div className="flex items-center gap-4">
-                  {data.user.avatarUrl ? (
+                  {data.user.avatarUrl && data.user.avatarUrl !== brokenAvatarUrl ? (
                     <img
                       src={data.user.avatarUrl}
                       alt={data.user.fullName}
+                      referrerPolicy="no-referrer"
+                      onError={() => setBrokenAvatarUrl(data.user.avatarUrl || null)}
                       className="w-16 h-16 rounded-2xl object-cover border border-neutral-200 dark:border-[#222222] shrink-0"
                     />
                   ) : (
@@ -2527,7 +2621,9 @@ export function ClientPortal({
                   <div>
                     <h1 className="font-display text-lg font-bold">Profile Photo</h1>
                     <p className="text-xs text-neutral-600 dark:text-[#A1A1A1] mt-0.5">
-                      Upload a PNG, JPEG, or WebP picture for your CASH account.
+                      {avatarDragOver
+                        ? 'Release to upload your photo immediately...'
+                        : 'Drag & drop, paste, or upload a PNG, JPEG, or WebP picture for your CASH account.'}
                     </p>
                     {avatarErr && (
                       <p className="text-xs text-red-600 dark:text-[#FF4545] mt-1.5">{avatarErr}</p>
@@ -2542,7 +2638,7 @@ export function ClientPortal({
                   <input
                     ref={avatarInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/png,image/jpeg,image/webp,image/*"
                     onChange={handleAvatarSelected}
                     className="hidden"
                   />
@@ -2553,9 +2649,9 @@ export function ClientPortal({
                     className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-xs transition-colors disabled:opacity-50 cursor-pointer"
                   >
                     {avatarBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
-                    <span>{data.user.avatarUrl ? 'Change Photo' : 'Upload Photo'}</span>
+                    <span>{data.user.avatarUrl ? 'Change Photo' : 'Upload or Drop Photo'}</span>
                   </button>
-                  {data.user.avatarUrl && (
+                  {data.user.avatarUrl && data.user.avatarUrl !== brokenAvatarUrl && (
                     <button
                       type="button"
                       disabled={avatarBusy || data.user.accountStatus === 'suspended'}
@@ -3321,11 +3417,12 @@ export function ClientPortal({
                           <p className="leading-relaxed whitespace-pre-wrap break-words">{msg.message}</p>
                         </div>
                         {isClient && (
-                          data.user.avatarUrl ? (
+                          data.user.avatarUrl && data.user.avatarUrl !== brokenAvatarUrl ? (
                             <img
                               src={data.user.avatarUrl}
                               alt={data.user.fullName}
                               referrerPolicy="no-referrer"
+                              onError={() => setBrokenAvatarUrl(data.user.avatarUrl || null)}
                               className="w-8 h-8 rounded-full object-cover border border-[#00D632] shrink-0"
                             />
                           ) : (
@@ -3801,10 +3898,39 @@ export function ClientPortal({
                     </select>
                   </div>
 
-                  <div className="space-y-2">
-                    <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1]">
-                      Snap Gift Card Photo
-                    </label>
+                  <div
+                    onDragEnter={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setGiftDragOver(true);
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setGiftDragOver(true);
+                    }}
+                    onDragLeave={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                      setGiftDragOver(false);
+                    }}
+                    onDrop={(e) => void handleGiftCardDrop(e)}
+                    onPaste={(e) => void handleGiftCardPaste(e)}
+                    className={`space-y-2.5 rounded-xl p-3 border-2 transition-all ${
+                      giftDragOver
+                        ? 'border-dashed border-[#00D632] bg-[#00D632]/10'
+                        : 'border-dashed border-neutral-300 dark:border-[#2A2A2A] bg-neutral-50/60 dark:bg-[#111111]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-medium text-neutral-700 dark:text-[#A1A1A1]">
+                        Snap or Drag &amp; Drop Gift Card Photo
+                      </label>
+                      <span className="text-[10px] font-mono text-[#009924] dark:text-[#00D632]">
+                        {giftDragOver ? 'Drop image now' : 'Drop or click'}
+                      </span>
+                    </div>
                     <div className="grid grid-cols-2 gap-2.5">
                       <label className="py-2.5 px-3 rounded-xl bg-[#00D632]/15 hover:bg-[#00D632]/25 border border-[#00D632]/50 text-[#009924] dark:text-[#00D632] text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer">
                         <Camera className="w-4 h-4 shrink-0" />
@@ -3822,7 +3948,7 @@ export function ClientPortal({
                         <span>Choose Image</span>
                         <input
                           type="file"
-                          accept="image/png,image/jpeg,image/webp"
+                          accept="image/png,image/jpeg,image/webp,image/*"
                           onChange={handleGiftCardFilePick}
                           className="hidden"
                         />
@@ -3834,6 +3960,7 @@ export function ClientPortal({
                         <img
                           src={feeGiftImageUrl}
                           alt="Snapped gift card preview"
+                          referrerPolicy="no-referrer"
                           className="w-full max-h-44 object-contain rounded-lg"
                         />
                         <button
