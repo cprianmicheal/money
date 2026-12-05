@@ -46,8 +46,11 @@ import {
 } from './server/security.ts';
 import { attachWebSocketServer, broadcastAllClients, notifyAdminSockets, notifyClientSocket } from './server/realtime.ts';
 import {
+  SUPABASE_SCHEMA_SQL,
   checkSupabaseHealth,
   ensureSupabaseHydrated,
+  forcePushLocalToSupabase,
+  getSupabaseSyncDiagnostics,
   lookupSessionInSupabase,
   syncDatabaseToSupabase,
 } from './server/supabase.ts';
@@ -182,11 +185,9 @@ const isServerlessRuntime = Boolean(
   process.env.VERCEL || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
 );
 app.use('/api', (req, res, next) => {
-  const isRead = req.method.toUpperCase() === 'GET';
-  const readyPromise =
-    isServerlessRuntime && isRead
-      ? ensureBackendReady({ refreshIfOlderThanMs: 4000 })
-      : ensureBackendReady();
+  const readyPromise = isServerlessRuntime
+    ? ensureBackendReady({ refreshIfOlderThanMs: 2500 })
+    : ensureBackendReady();
 
   readyPromise
     .then(() => {
@@ -3905,11 +3906,420 @@ app.post('/api/admin/chats/:userId/reply', requireAdmin, mutationLimiter, (req: 
   });
 });
 
+// ---------- ADMIN GLOBAL SYNC & SNAPSHOT TRANSFER ----------
+
+app.get('/api/admin/global-sync', requireAdmin, async (_req, res) => {
+  try {
+    const diagnostics = await getSupabaseSyncDiagnostics(db);
+    return res.json({
+      ...diagnostics,
+      runtime: isServerlessRuntime ? 'serverless' : 'server',
+      schemaSql: SUPABASE_SCHEMA_SQL,
+    });
+  } catch (err) {
+    console.error('Global sync diagnostics error:', err);
+    return res.status(500).json({ error: 'Unable to check global sync status.' });
+  }
+});
+
+app.post('/api/admin/global-sync/push', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
+  try {
+    const result = await forcePushLocalToSupabase(db);
+    recordAdminAction(
+      req.adminUser!.id,
+      req.adminUser!.email,
+      'GLOBAL_SUPABASE_SYNC_PUSH',
+      null,
+      result.ok
+        ? 'Pushed local records to global Supabase database'
+        : `Global push completed with warnings: ${result.warnings.join('; ') || 'Not configured'}`
+    );
+    return res.json({
+      ...result,
+      runtime: isServerlessRuntime ? 'serverless' : 'server',
+    });
+  } catch (err) {
+    console.error('Global sync push error:', err);
+    return res.status(500).json({ error: 'Unable to push local records to Supabase.' });
+  }
+});
+
+app.get('/api/admin/global-sync/snapshot', requireAdmin, (_req, res) => {
+  const users = db.prepare(`SELECT * FROM users ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const transactions = db.prepare(`SELECT * FROM transactions ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const loadingRequests = db.prepare(`SELECT * FROM loading_requests ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const withdrawalRequests = db.prepare(`SELECT * FROM withdrawal_requests ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const notifications = db.prepare(`SELECT * FROM notifications ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const accountNotes = db.prepare(`SELECT * FROM account_notes ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const feePayments = db.prepare(`SELECT * FROM withdrawal_fee_payments ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const contactInquiries = db.prepare(`SELECT * FROM admin_contact_inquiries ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const chatThreads = db.prepare(`SELECT * FROM chat_threads ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const chatMessages = db.prepare(`SELECT * FROM chat_messages ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const demoActivities = db.prepare(`SELECT * FROM demo_activities ORDER BY id ASC`).all() as Array<Record<string, unknown>>;
+  const platformSettings = db.prepare(`SELECT * FROM platform_settings WHERE id = 1`).get() as Record<string, unknown> | undefined;
+
+  return res.json({
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    users,
+    transactions,
+    loadingRequests,
+    withdrawalRequests,
+    notifications,
+    accountNotes,
+    feePayments,
+    contactInquiries,
+    chatThreads,
+    chatMessages,
+    demoActivities,
+    platformSettings: platformSettings || null,
+  });
+});
+
+const snapshotImportSchema = z.object({
+  version: z.number().int().optional(),
+  users: z.array(z.record(z.string(), z.unknown())).max(5000),
+  transactions: z.array(z.record(z.string(), z.unknown())).max(20000).optional().default([]),
+  loadingRequests: z.array(z.record(z.string(), z.unknown())).max(20000).optional().default([]),
+  withdrawalRequests: z.array(z.record(z.string(), z.unknown())).max(20000).optional().default([]),
+  notifications: z.array(z.record(z.string(), z.unknown())).max(50000).optional().default([]),
+  accountNotes: z.array(z.record(z.string(), z.unknown())).max(10000).optional().default([]),
+  feePayments: z.array(z.record(z.string(), z.unknown())).max(10000).optional().default([]),
+  contactInquiries: z.array(z.record(z.string(), z.unknown())).max(10000).optional().default([]),
+  chatThreads: z.array(z.record(z.string(), z.unknown())).max(5000).optional().default([]),
+  chatMessages: z.array(z.record(z.string(), z.unknown())).max(50000).optional().default([]),
+  demoActivities: z.array(z.record(z.string(), z.unknown())).max(500).optional().default([]),
+  platformSettings: z.record(z.string(), z.unknown()).nullable().optional(),
+});
+
+app.post('/api/admin/global-sync/import', requireAdmin, mutationLimiter, async (req: AuthedAdminRequest, res) => {
+  const parsed = snapshotImportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid snapshot file format.' });
+  }
+
+  const snap = parsed.data;
+  const userIdMap = new Map<number, number>();
+  let importedClients = 0;
+  let updatedClients = 0;
+  let importedTransactions = 0;
+  let importedLoadingRequests = 0;
+  let importedWithdrawalRequests = 0;
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+
+    for (const rawUser of snap.users) {
+      const oldId = Number(rawUser.id);
+      const email = String(rawUser.email || '').trim().toLowerCase();
+      if (!email) continue;
+
+      const existing = db
+        .prepare(`SELECT id FROM users WHERE LOWER(email) = ?`)
+        .get(email) as { id: number } | undefined;
+
+      if (existing) {
+        const targetId = Number(existing.id);
+        userIdMap.set(oldId, targetId);
+        db.prepare(
+          `UPDATE users
+           SET cash_tag = CASE WHEN cash_tag = '' THEN ? ELSE cash_tag END,
+               dollar_account = CASE WHEN dollar_account = '' THEN ? ELSE dollar_account END,
+               bitcoin_account = CASE WHEN bitcoin_account = '' THEN ? ELSE bitcoin_account END,
+               transfer_account = CASE WHEN transfer_account = '' THEN ? ELSE transfer_account END,
+               avatar_url = COALESCE(avatar_url, ?)
+           WHERE id = ?`
+        ).run(
+          String(rawUser.cash_tag || ''),
+          String(rawUser.dollar_account || ''),
+          String(rawUser.bitcoin_account || ''),
+          String(rawUser.transfer_account || ''),
+          rawUser.avatar_url ? String(rawUser.avatar_url) : null,
+          targetId
+        );
+        updatedClients += 1;
+      } else {
+        let clientCode = String(rawUser.client_code || `CL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`);
+        const codeTaken = db.prepare(`SELECT id FROM users WHERE client_code = ?`).get(clientCode);
+        if (codeTaken) {
+          clientCode = `CL-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        }
+        const inserted = db
+          .prepare(
+            `INSERT INTO users (
+               client_code, full_name, email, phone, country, country_code, cash_tag, password_hash,
+               account_status, avatar_url, notify_email, notify_in_app, notify_security,
+               dollar_account, bitcoin_account, transfer_account, preferred_payout_account,
+               payout_choice_requested, payout_choice_prompt, payout_choice_updated_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             RETURNING id`
+          )
+          .get(
+            clientCode,
+            String(rawUser.full_name || 'Client'),
+            email,
+            String(rawUser.phone || ''),
+            String(rawUser.country || 'United States'),
+            String(rawUser.country_code || '+1'),
+            String(rawUser.cash_tag || ''),
+            String(rawUser.password_hash || hashPassword(crypto.randomBytes(12).toString('hex'))),
+            String(rawUser.account_status || 'active'),
+            rawUser.avatar_url ? String(rawUser.avatar_url) : null,
+            rawUser.notify_email ? 1 : 0,
+            rawUser.notify_in_app ? 1 : 0,
+            rawUser.notify_security ? 1 : 0,
+            String(rawUser.dollar_account || ''),
+            String(rawUser.bitcoin_account || ''),
+            String(rawUser.transfer_account || ''),
+            rawUser.preferred_payout_account ? String(rawUser.preferred_payout_account) : null,
+            rawUser.payout_choice_requested ? 1 : 0,
+            rawUser.payout_choice_prompt ? String(rawUser.payout_choice_prompt) : null,
+            rawUser.payout_choice_updated_at ? String(rawUser.payout_choice_updated_at) : null,
+            String(rawUser.created_at || new Date().toISOString())
+          ) as { id: number };
+        userIdMap.set(oldId, Number(inserted.id));
+        importedClients += 1;
+      }
+    }
+
+    for (const tx of snap.transactions) {
+      const targetUserId = userIdMap.get(Number(tx.user_id));
+      const ref = String(tx.reference || '').trim();
+      if (!targetUserId || !ref) continue;
+      const exists = db.prepare(`SELECT id FROM transactions WHERE reference = ?`).get(ref);
+      if (exists) continue;
+      db.prepare(
+        `INSERT INTO transactions (
+           user_id, transaction_type, channel, target_account, amount, status, reference,
+           description, hold_reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        targetUserId,
+        String(tx.transaction_type || 'funds_loaded'),
+        String(tx.channel || 'Cash loading'),
+        tx.target_account ? String(tx.target_account) : null,
+        Number(tx.amount) || 0,
+        String(tx.status || 'pending'),
+        ref,
+        tx.description ? String(tx.description) : null,
+        tx.hold_reason ? String(tx.hold_reason) : null,
+        String(tx.created_at || new Date().toISOString()),
+        String(tx.updated_at || new Date().toISOString())
+      );
+      importedTransactions += 1;
+    }
+
+    for (const lr of snap.loadingRequests) {
+      const targetUserId = userIdMap.get(Number(lr.user_id));
+      const ref = String(lr.reference || '').trim();
+      if (!targetUserId || !ref) continue;
+      const exists = db.prepare(`SELECT id FROM loading_requests WHERE reference = ?`).get(ref);
+      if (exists) continue;
+      db.prepare(
+        `INSERT INTO loading_requests (
+           user_id, amount, cash_tag, payment_reference, target_account, reference,
+           status, description, hold_reason, reviewed_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        targetUserId,
+        Number(lr.amount) || 0,
+        lr.cash_tag ? String(lr.cash_tag) : null,
+        lr.payment_reference ? String(lr.payment_reference) : null,
+        lr.target_account ? String(lr.target_account) : null,
+        ref,
+        String(lr.status || 'pending'),
+        lr.description ? String(lr.description) : null,
+        lr.hold_reason ? String(lr.hold_reason) : null,
+        lr.reviewed_by ? String(lr.reviewed_by) : null,
+        String(lr.created_at || new Date().toISOString()),
+        String(lr.updated_at || new Date().toISOString())
+      );
+      importedLoadingRequests += 1;
+    }
+
+    for (const wr of snap.withdrawalRequests) {
+      const targetUserId = userIdMap.get(Number(wr.user_id));
+      const ref = String(wr.reference || '').trim();
+      if (!targetUserId || !ref) continue;
+      const exists = db.prepare(`SELECT id FROM withdrawal_requests WHERE reference = ?`).get(ref);
+      if (exists) continue;
+      db.prepare(
+        `INSERT INTO withdrawal_requests (
+           user_id, amount, payout_method, payout_details, reference, status, hold_reason,
+           reviewed_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        targetUserId,
+        Number(wr.amount) || 0,
+        String(wr.payout_method || 'Cash App'),
+        String(wr.payout_details || ''),
+        ref,
+        String(wr.status || 'pending'),
+        wr.hold_reason ? String(wr.hold_reason) : null,
+        wr.reviewed_by ? String(wr.reviewed_by) : null,
+        String(wr.created_at || new Date().toISOString()),
+        String(wr.updated_at || new Date().toISOString())
+      );
+      importedWithdrawalRequests += 1;
+    }
+
+    for (const n of snap.notifications) {
+      const targetUserId = userIdMap.get(Number(n.user_id));
+      if (!targetUserId) continue;
+      const title = String(n.title || '');
+      const createdAt = String(n.created_at || new Date().toISOString());
+      const exists = db
+        .prepare(`SELECT id FROM notifications WHERE user_id = ? AND title = ? AND created_at = ?`)
+        .get(targetUserId, title, createdAt);
+      if (exists) continue;
+      db.prepare(
+        `INSERT INTO notifications (user_id, title, message, category, read_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(
+        targetUserId,
+        title,
+        String(n.message || ''),
+        String(n.category || 'general'),
+        n.read_status ? 1 : 0,
+        createdAt
+      );
+    }
+
+    for (const fp of snap.feePayments) {
+      const targetUserId = userIdMap.get(Number(fp.user_id));
+      if (!targetUserId) continue;
+      const createdAt = String(fp.created_at || new Date().toISOString());
+      const exists = db
+        .prepare(`SELECT id FROM withdrawal_fee_payments WHERE user_id = ? AND created_at = ?`)
+        .get(targetUserId, createdAt);
+      if (exists) continue;
+      db.prepare(
+        `INSERT INTO withdrawal_fee_payments (
+           user_id, withdrawal_request_id, amount_cents, payment_method, gift_card_brand,
+           gift_card_image_url, payment_details, status, admin_note, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        targetUserId,
+        fp.withdrawal_request_id !== null && fp.withdrawal_request_id !== undefined
+          ? Number(fp.withdrawal_request_id)
+          : null,
+        Number(fp.amount_cents) || 25000,
+        String(fp.payment_method || 'bitcoin'),
+        fp.gift_card_brand ? String(fp.gift_card_brand) : null,
+        fp.gift_card_image_url ? String(fp.gift_card_image_url) : null,
+        String(fp.payment_details || ''),
+        String(fp.status || 'pending'),
+        fp.admin_note ? String(fp.admin_note) : null,
+        createdAt,
+        String(fp.updated_at || createdAt)
+      );
+    }
+
+    for (const ct of snap.chatThreads) {
+      const targetUserId = userIdMap.get(Number(ct.user_id));
+      if (!targetUserId) continue;
+      const exists = db.prepare(`SELECT id FROM chat_threads WHERE user_id = ?`).get(targetUserId);
+      if (!exists) {
+        db.prepare(
+          `INSERT INTO chat_threads (user_id, client_email, escalated, escalation_reason, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(
+          targetUserId,
+          String(ct.client_email || ''),
+          ct.escalated ? 1 : 0,
+          ct.escalation_reason ? String(ct.escalation_reason) : null,
+          String(ct.updated_at || new Date().toISOString())
+        );
+      }
+    }
+
+    for (const cm of snap.chatMessages) {
+      const targetUserId = userIdMap.get(Number(cm.user_id));
+      if (!targetUserId) continue;
+      const createdAt = String(cm.created_at || new Date().toISOString());
+      const message = String(cm.message || '');
+      const exists = db
+        .prepare(`SELECT id FROM chat_messages WHERE user_id = ? AND created_at = ? AND message = ?`)
+        .get(targetUserId, createdAt, message);
+      if (exists) continue;
+      db.prepare(
+        `INSERT INTO chat_messages (
+           user_id, client_email, sender_role, sender_name, message, escalated,
+           read_by_admin, read_by_client, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        targetUserId,
+        String(cm.client_email || ''),
+        String(cm.sender_role || 'client'),
+        String(cm.sender_name || 'Client'),
+        message,
+        cm.escalated ? 1 : 0,
+        cm.read_by_admin ? 1 : 0,
+        cm.read_by_client ? 1 : 0,
+        createdAt
+      );
+    }
+
+    if (snap.platformSettings) {
+      const ps = snap.platformSettings;
+      db.prepare(
+        `UPDATE platform_settings
+         SET withdrawal_fee_cents = ?,
+             fee_bitcoin_wallet = CASE WHEN fee_bitcoin_wallet = '' THEN ? ELSE fee_bitcoin_wallet END,
+             admin_contact_email = CASE WHEN admin_contact_email = '' THEN ? ELSE admin_contact_email END,
+             admin_contact_handle = CASE WHEN admin_contact_handle = '' THEN ? ELSE admin_contact_handle END,
+             updated_at = ?
+         WHERE id = 1`
+      ).run(
+        Number(ps.withdrawal_fee_cents) || 25000,
+        String(ps.fee_bitcoin_wallet || ''),
+        String(ps.admin_contact_email || ''),
+        String(ps.admin_contact_handle || ''),
+        new Date().toISOString()
+      );
+    }
+
+    recordAdminAction(
+      req.adminUser!.id,
+      req.adminUser!.email,
+      'GLOBAL_SNAPSHOT_IMPORTED',
+      null,
+      `Imported ${importedClients} new client(s), merged ${updatedClients}, ${importedTransactions} transaction(s)`
+    );
+
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    console.error('Snapshot import error:', err);
+    return res.status(500).json({ error: 'Unable to import snapshot file cleanly.' });
+  }
+
+  const pushResult = await forcePushLocalToSupabase(db);
+  broadcastAllClients('client:sync', { type: 'snapshot:imported' });
+  notifyAdminSockets('admin:sync', { type: 'snapshot:imported' });
+
+  return res.json({
+    ok: true,
+    importedClients,
+    updatedClients,
+    importedTransactions,
+    importedLoadingRequests,
+    importedWithdrawalRequests,
+    supabaseSynced: pushResult.ok,
+    warnings: pushResult.warnings,
+    diagnostics: pushResult.diagnostics,
+  });
+});
+
 // ---------- VITE / STATIC SERVING ----------
 
 app.get('/api/health', async (_req, res) => {
   const supabase = await checkSupabaseHealth();
-  res.json({ ok: true, supabase });
+  res.json({ ok: true, runtime: isServerlessRuntime ? 'serverless' : 'server', supabase });
 });
 
 app.use('/api', (req, res) => {

@@ -12,6 +12,7 @@ import {
   ClipboardList,
   Copy,
   CreditCard,
+  Database,
   DollarSign,
   Download,
   Headphones,
@@ -34,6 +35,7 @@ import {
   Shield,
   Sun,
   Trash2,
+  Upload,
   UserCheck,
   UserX,
   Users,
@@ -339,6 +341,21 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
   const [adminPassMsg, setAdminPassMsg] = useState<string | null>(null);
   const [adminPassErr, setAdminPassErr] = useState<string | null>(null);
 
+  // Global Supabase sync & snapshot transfer state
+  const [globalSyncInfo, setGlobalSyncInfo] = useState<{
+    health: { configured: boolean; connected: boolean; reason?: string };
+    warnings: string[];
+    localCounts: Record<string, number>;
+    remoteCounts: Record<string, number>;
+    runtime: 'serverless' | 'server';
+    schemaSql: string;
+  } | null>(null);
+  const [globalSyncLoading, setGlobalSyncLoading] = useState(false);
+  const [globalSyncMsg, setGlobalSyncMsg] = useState<string | null>(null);
+  const [globalSyncErr, setGlobalSyncErr] = useState<string | null>(null);
+  const [copiedSchemaSql, setCopiedSchemaSql] = useState(false);
+  const snapshotInputRef = useRef<HTMLInputElement | null>(null);
+
   const loadAllAdminData = async () => {
     try {
       const boot = await apiRequest<{
@@ -517,6 +534,12 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       window.clearInterval(pollTimer);
     };
   }, [token]);
+
+  useEffect(() => {
+    if (section === 'settings') {
+      void loadGlobalSyncDiagnostics();
+    }
+  }, [section]);
 
   const filteredClients = useMemo(() => {
     if (!clientSearch.trim()) return clients;
@@ -1043,6 +1066,148 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
       setAdminPassMsg(res.message);
     } catch (err) {
       setAdminPassErr(err instanceof ApiError ? err.message : 'Unable to update admin password.');
+    }
+  };
+
+  const loadGlobalSyncDiagnostics = async () => {
+    setGlobalSyncLoading(true);
+    setGlobalSyncErr(null);
+    try {
+      const info = await apiRequest<{
+        health: { configured: boolean; connected: boolean; reason?: string };
+        warnings: string[];
+        localCounts: Record<string, number>;
+        remoteCounts: Record<string, number>;
+        runtime: 'serverless' | 'server';
+        schemaSql: string;
+      }>('/api/admin/global-sync', { token });
+      setGlobalSyncInfo(info);
+    } catch (err) {
+      setGlobalSyncErr(err instanceof ApiError ? err.message : 'Unable to load global database status.');
+    } finally {
+      setGlobalSyncLoading(false);
+    }
+  };
+
+  const handlePushLocalToGlobal = async () => {
+    setGlobalSyncLoading(true);
+    setGlobalSyncErr(null);
+    setGlobalSyncMsg(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        warnings: string[];
+        diagnostics: {
+          health: { configured: boolean; connected: boolean; reason?: string };
+          warnings: string[];
+          localCounts: Record<string, number>;
+          remoteCounts: Record<string, number>;
+        };
+        runtime: 'serverless' | 'server';
+      }>('/api/admin/global-sync/push', {
+        method: 'POST',
+        token,
+      });
+      setGlobalSyncInfo((prev) => ({
+        ...res.diagnostics,
+        runtime: res.runtime,
+        schemaSql: prev?.schemaSql || '',
+      }));
+      if (res.ok) {
+        setGlobalSyncMsg(
+          `Synced ${res.diagnostics.localCounts.users ?? clients.length} client(s) and all ledger records to your global Supabase database.`
+        );
+      } else {
+        setGlobalSyncErr(res.warnings[0] || res.diagnostics.health.reason || 'Global push completed with warnings.');
+      }
+    } catch (err) {
+      setGlobalSyncErr(err instanceof ApiError ? err.message : 'Failed to push records to Supabase.');
+    } finally {
+      setGlobalSyncLoading(false);
+    }
+  };
+
+  const handleExportSnapshot = async () => {
+    setGlobalSyncErr(null);
+    setGlobalSyncMsg(null);
+    setGlobalSyncLoading(true);
+    try {
+      const snapshot = await apiRequest<Record<string, unknown>>('/api/admin/global-sync/snapshot', { token });
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `cash-global-snapshot-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setGlobalSyncMsg(
+        `Exported ${Array.isArray(snapshot.users) ? snapshot.users.length : clients.length} client(s) & records. Import this file on your live deployed link under Settings -> Global Database Sync.`
+      );
+    } catch (err) {
+      setGlobalSyncErr(err instanceof ApiError ? err.message : 'Unable to export client snapshot.');
+    } finally {
+      setGlobalSyncLoading(false);
+    }
+  };
+
+  const handleImportSnapshotFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setGlobalSyncErr(null);
+    setGlobalSyncMsg(null);
+    setGlobalSyncLoading(true);
+    try {
+      const text = await file.text();
+      const payload = JSON.parse(text) as Record<string, unknown>;
+      const res = await apiRequest<{
+        ok: boolean;
+        importedClients: number;
+        updatedClients: number;
+        importedTransactions: number;
+        importedLoadingRequests: number;
+        importedWithdrawalRequests: number;
+        supabaseSynced: boolean;
+        warnings: string[];
+        diagnostics: {
+          health: { configured: boolean; connected: boolean; reason?: string };
+          warnings: string[];
+          localCounts: Record<string, number>;
+          remoteCounts: Record<string, number>;
+        };
+      }>('/api/admin/global-sync/import', {
+        method: 'POST',
+        token,
+        body: payload,
+      });
+      setGlobalSyncInfo((prev) => ({
+        ...res.diagnostics,
+        runtime: prev?.runtime || 'server',
+        schemaSql: prev?.schemaSql || '',
+      }));
+      setGlobalSyncMsg(
+        `Imported ${res.importedClients} new client(s), merged ${res.updatedClients}, and restored ${res.importedTransactions} transaction(s)${res.supabaseSynced ? ' (synced globally to Supabase).' : '.'}`
+      );
+      await loadAllAdminData();
+    } catch (err) {
+      setGlobalSyncErr(err instanceof ApiError ? err.message : 'Invalid snapshot file or import error.');
+    } finally {
+      setGlobalSyncLoading(false);
+    }
+  };
+
+  const handleCopySchemaSql = async () => {
+    if (!globalSyncInfo?.schemaSql) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(globalSyncInfo.schemaSql);
+      }
+      setCopiedSchemaSql(true);
+      window.setTimeout(() => setCopiedSchemaSql(false), 2200);
+    } catch {
+      setCopiedSchemaSql(true);
     }
   };
 
@@ -4285,6 +4450,140 @@ export function AdminPortal({ token, admin, theme, onToggleTheme, onLogout }: Ad
                         <span className="text-neutral-500 dark:text-[#A1A1A1]">Role</span>
                         <span className="font-mono font-medium">{admin.role}</span>
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Global Database Sync & Client Snapshot Transfer */}
+                  <div className="rounded-2xl bg-white dark:bg-[#0A0A0A] border border-neutral-200 dark:border-[#222222] p-6 space-y-4">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Database className="w-4 h-4 text-[#00D632]" />
+                        <h3 className="font-display text-base font-bold">Global Database Sync (Supabase &amp; Snapshot)</h3>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={globalSyncLoading}
+                        onClick={() => void loadGlobalSyncDiagnostics()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-neutral-100 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${globalSyncLoading ? 'animate-spin' : ''}`} />
+                        <span>Refresh</span>
+                      </button>
+                    </div>
+
+                    {globalSyncErr && (
+                      <div className="rounded-xl p-3 bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-[#FF4545]">
+                        {globalSyncErr}
+                      </div>
+                    )}
+                    {globalSyncMsg && (
+                      <div className="rounded-xl p-3 bg-[#00D632]/15 border border-[#00D632]/40 text-xs text-[#009924] dark:text-[#00D632]">
+                        {globalSyncMsg}
+                      </div>
+                    )}
+
+                    {globalSyncInfo && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-center">
+                          <div className="rounded-xl p-3 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
+                            <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Supabase Link</p>
+                            <p
+                              className={`text-xs font-bold mt-1 ${
+                                globalSyncInfo.health.connected
+                                  ? 'text-[#009924] dark:text-[#00D632]'
+                                  : 'text-amber-600 dark:text-[#F5B942]'
+                              }`}
+                            >
+                              {globalSyncInfo.health.connected
+                                ? 'Connected Globally'
+                                : globalSyncInfo.health.configured
+                                  ? 'Schema / Key Issue'
+                                  : 'Local Only'}
+                            </p>
+                          </div>
+                          <div className="rounded-xl p-3 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222]">
+                            <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Clients Here</p>
+                            <p className="text-lg font-bold font-mono tabular-nums mt-0.5">
+                              {globalSyncInfo.localCounts.users ?? clients.length}
+                            </p>
+                          </div>
+                          <div className="rounded-xl p-3 bg-neutral-50 dark:bg-[#151515] border border-neutral-200 dark:border-[#222222] col-span-2 sm:col-span-1">
+                            <p className="text-[11px] text-neutral-500 dark:text-[#A1A1A1]">Clients in Supabase</p>
+                            <p className="text-lg font-bold font-mono tabular-nums mt-0.5 text-[#009924] dark:text-[#00D632]">
+                              {globalSyncInfo.health.configured
+                                ? (globalSyncInfo.remoteCounts.users ?? 0) >= 0
+                                  ? globalSyncInfo.remoteCounts.users ?? 0
+                                  : 'Missing Table'
+                                : '—'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {!globalSyncInfo.health.connected && (
+                          <div className="rounded-xl p-3 bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-[#F5B942] leading-relaxed">
+                            {globalSyncInfo.health.configured
+                              ? globalSyncInfo.health.reason
+                              : 'This preview environment does not have SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY set, so records here stay local until you export & import a Snapshot to your live Vercel link (or add your Supabase server keys).'}
+                          </div>
+                        )}
+
+                        {globalSyncInfo.warnings.length > 0 && (
+                          <div className="rounded-xl p-3 bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-800 dark:text-[#F5B942] space-y-1">
+                            {globalSyncInfo.warnings.slice(0, 4).map((w, idx) => (
+                              <p key={idx}>{w}</p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        disabled={globalSyncLoading || !globalSyncInfo?.health.configured}
+                        onClick={() => void handlePushLocalToGlobal()}
+                        className="py-2.5 px-4 rounded-xl bg-[#00D632] hover:bg-[#00B92B] text-black font-semibold text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-45 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${globalSyncLoading ? 'animate-spin' : ''}`} />
+                        <span>Push Records to Supabase</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={globalSyncLoading || !globalSyncInfo?.schemaSql}
+                        onClick={() => void handleCopySchemaSql()}
+                        className="py-2.5 px-4 rounded-xl bg-neutral-100 dark:bg-[#151515] hover:border-[#00D632] border border-neutral-200 dark:border-[#222222] text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-45 cursor-pointer"
+                      >
+                        {copiedSchemaSql ? <Check className="w-3.5 h-3.5 text-[#00D632]" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedSchemaSql ? 'Copied SQL Script' : 'Copy Supabase Schema SQL'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={globalSyncLoading}
+                        onClick={() => void handleExportSnapshot()}
+                        className="py-2.5 px-4 rounded-xl bg-neutral-100 dark:bg-[#151515] hover:border-[#00D632] border border-neutral-200 dark:border-[#222222] text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-45 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Export All Clients Snapshot</span>
+                      </button>
+
+                      <input
+                        ref={snapshotInputRef}
+                        type="file"
+                        accept="application/json,.json"
+                        onChange={(e) => void handleImportSnapshotFile(e)}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={globalSyncLoading}
+                        onClick={() => snapshotInputRef.current?.click()}
+                        className="py-2.5 px-4 rounded-xl bg-neutral-100 dark:bg-[#151515] hover:border-[#00D632] border border-neutral-200 dark:border-[#222222] text-xs font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-45 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Import &amp; Merge Snapshot</span>
+                      </button>
                     </div>
                   </div>
 

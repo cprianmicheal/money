@@ -24,6 +24,7 @@ import { CountryFlag } from './CountryFlag';
 import { CountrySelect } from './CountrySelect';
 import { DemoActivityPopup } from './DemoActivityPopup';
 import { HomepageSpreadingMoneyLayer, LiveCountingMoneyStrip } from './HomepageMoneyMotion';
+import { PasswordSuggester } from './PasswordSuggester';
 import type {
   ChatMessageRecord,
   ClientUser,
@@ -107,6 +108,8 @@ export function LandingAuthPage({
   const [copiedRecoveryCode, setCopiedRecoveryCode] = useState(false);
   const [checkingAdminCode, setCheckingAdminCode] = useState(false);
   const [showRecoveryPass, setShowRecoveryPass] = useState(false);
+  const [signupPassFocused, setSignupPassFocused] = useState(false);
+  const [recoveryPassFocused, setRecoveryPassFocused] = useState(false);
 
   const selectedCountry = useMemo(
     () => COUNTRIES.find((c) => c.code === selectedCountryCode) || COUNTRIES[0],
@@ -640,6 +643,8 @@ export function LandingAuthPage({
                       type={showSignupPass ? 'text' : 'password'}
                       required
                       value={signupPassword}
+                      onFocus={() => setSignupPassFocused(true)}
+                      onBlur={() => setSignupPassFocused(false)}
                       onChange={(e) => setSignupPassword(e.target.value)}
                       placeholder="Create a strong password"
                       className="w-full px-3.5 py-2.5 pr-10 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm text-neutral-950 dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-600 focus:outline-none focus:border-[#00D632]"
@@ -656,6 +661,16 @@ export function LandingAuthPage({
                   <p className="mt-1.5 text-[11px] text-neutral-500 dark:text-[#A1A1A1]">
                     Requires 8+ characters, uppercase &amp; lowercase letters, a digit, and a special character.
                   </p>
+                  <PasswordSuggester
+                    visible={signupPassFocused || signupPassword.length > 0}
+                    currentValue={signupPassword}
+                    context={{ email: signupEmail, fullName, phone }}
+                    onApply={(pw) => {
+                      setSignupPassword(pw);
+                      setConfirmPassword(pw);
+                      setShowSignupPass(true);
+                    }}
+                  />
                   {signupPassword.length > 0 && (
                     <div className="mt-2.5 rounded-xl p-3 bg-neutral-100/90 dark:bg-[#121212] border border-neutral-200 dark:border-[#222222] space-y-2">
                       <div className="flex items-center justify-between text-[11px] font-semibold">
@@ -1161,6 +1176,8 @@ export function LandingAuthPage({
                           type={showRecoveryPass ? 'text' : 'password'}
                           required
                           value={recoveryNewPass}
+                          onFocus={() => setRecoveryPassFocused(true)}
+                          onBlur={() => setRecoveryPassFocused(false)}
                           onChange={(e) => setRecoveryNewPass(e.target.value)}
                           placeholder="8+ chars, uppercase, digit & special symbol"
                           className="w-full px-3.5 py-2.5 pr-10 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm text-neutral-950 dark:text-white focus:outline-none focus:border-[#00D632]"
@@ -1174,6 +1191,16 @@ export function LandingAuthPage({
                           {showRecoveryPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
                       </div>
+                      <PasswordSuggester
+                        visible={recoveryPassFocused || recoveryNewPass.length > 0}
+                        currentValue={recoveryNewPass}
+                        context={{ email: recoveryEmail }}
+                        onApply={(pw) => {
+                          setRecoveryNewPass(pw);
+                          setRecoveryConfirmPass(pw);
+                          setShowRecoveryPass(true);
+                        }}
+                      />
                       {recoveryNewPass.length > 0 && !recoveryPasswordEval.isValid && recoveryPasswordEval.errorMessage && (
                         <p className="mt-1.5 text-[11px] font-medium text-red-600 dark:text-[#FF4545] leading-snug">
                           {recoveryPasswordEval.errorMessage}

@@ -209,14 +209,22 @@ export async function apiRequest<T>(
   if (isExpressJson) {
     backendMode = 'express';
   } else if (backendMode !== 'express' && path.startsWith('/api')) {
-    return runStaticFallback<T>(path, options);
+    const isGenuineStaticHost =
+      !getConfiguredApiBase() &&
+      !hasCashHeader &&
+      (response.status === 404 || looksLikeHtml(contentType, rawText));
+    if (isGenuineStaticHost) {
+      return runStaticFallback<T>(path, options);
+    }
   }
 
   if (!response.ok) {
     const message =
       typeof data.error === 'string' && data.error.length > 0
         ? data.error
-        : `Request failed (${response.status})`;
+        : response.status === 413
+          ? 'Uploaded image or payload is too large. Please try a smaller image.'
+          : `Request failed (${response.status})`;
     throw new ApiError(message, response.status);
   }
 

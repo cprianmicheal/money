@@ -40,6 +40,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { findCountryByNameOrCode } from '../shared/countries';
 import { evaluatePasswordStrength } from '../shared/passwordPolicy';
+import { PasswordSuggester } from './PasswordSuggester';
 import type {
   ChatMessageRecord,
   ClientUser,
@@ -303,6 +304,7 @@ export function ClientPortal({
   const [passSaving, setPassSaving] = useState(false);
   const [passMsg, setPassMsg] = useState<string | null>(null);
   const [passErr, setPassErr] = useState<string | null>(null);
+  const [newPassFocused, setNewPassFocused] = useState(false);
 
   // Receiving accounts (Dollar, Bitcoin, Transfer)
   const [dollarAccount, setDollarAccount] = useState(initialData.user.dollarAccount || '');
@@ -3094,10 +3096,42 @@ export function ClientPortal({
                     type={showPassFields ? 'text' : 'password'}
                     required
                     value={newPass}
+                    onFocus={() => setNewPassFocused(true)}
+                    onBlur={() => setNewPassFocused(false)}
                     onChange={(e) => setNewPass(e.target.value)}
-                    placeholder="At least 8 characters with letters & numbers"
+                    placeholder="8+ chars, uppercase, lowercase, digit & special character"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-50 dark:bg-[#151515] border border-neutral-300 dark:border-[#222222] text-sm focus:outline-none focus:border-[#00D632]"
                   />
+                  <PasswordSuggester
+                    visible={newPassFocused || newPass.length > 0}
+                    currentValue={newPass}
+                    context={{
+                      email: data.user.email,
+                      fullName: data.user.fullName,
+                      phone: data.user.phone,
+                    }}
+                    onApply={(pw) => {
+                      setNewPass(pw);
+                      setConfirmNewPass(pw);
+                      setShowPassFields(true);
+                    }}
+                  />
+                  {newPass.length > 0 && (() => {
+                    const pwEval = evaluatePasswordStrength(newPass, {
+                      email: data.user.email,
+                      fullName: data.user.fullName,
+                      phone: data.user.phone,
+                    });
+                    return !pwEval.isValid && pwEval.errorMessage ? (
+                      <p className="mt-1.5 text-[11px] font-medium text-red-600 dark:text-[#FF4545] leading-snug">
+                        {pwEval.errorMessage}
+                      </p>
+                    ) : pwEval.isValid ? (
+                      <p className="mt-1.5 text-[11px] font-semibold text-[#009924] dark:text-[#00D632]">
+                        Strong password verified.
+                      </p>
+                    ) : null;
+                  })()}
                 </div>
 
                 <div>

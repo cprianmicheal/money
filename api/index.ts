@@ -18,58 +18,67 @@ function normalizeVercelApiUrl(rawUrl: string | undefined): string {
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  await ensureBackendReady();
-
-  req.url = normalizeVercelApiUrl(req.url);
-  const method = String(req.method || 'GET').toUpperCase();
-
-  // If Vercel runtime pre-parsed req.body, prevent Express body-parser from re-reading an empty stream.
-  const preParsedReq = req as IncomingMessage & { body?: unknown; _body?: boolean };
-  if (preParsedReq.body !== undefined && preParsedReq._body !== true) {
-    if (typeof preParsedReq.body === 'string') {
-      const ct = String(req.headers['content-type'] || '').toLowerCase();
-      if (ct.includes('application/json')) {
-        try {
-          preParsedReq.body = JSON.parse(preParsedReq.body);
-        } catch {
-          // Leave raw body string for route error handling
-        }
-      }
-    }
-    preParsedReq._body = true;
-  }
-
   res.setHeader('X-Cash-Api', '1');
   res.setHeader('X-Cash-Runtime', 'vercel');
 
-  await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    const finish = async () => {
-      if (settled) return;
-      settled = true;
-      try {
-        if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) && res.statusCode < 400) {
-          await syncBackendToSupabase();
+  try {
+    await ensureBackendReady({ refreshIfOlderThanMs: 2500 });
+
+    req.url = normalizeVercelApiUrl(req.url);
+    const method = String(req.method || 'GET').toUpperCase();
+
+    // If Vercel runtime pre-parsed req.body, prevent Express body-parser from re-reading an empty stream.
+    const preParsedReq = req as IncomingMessage & { body?: unknown; _body?: boolean };
+    if (preParsedReq.body !== undefined && preParsedReq._body !== true) {
+      if (typeof preParsedReq.body === 'string') {
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          try {
+            preParsedReq.body = JSON.parse(preParsedReq.body);
+          } catch {
+            // Leave raw body string for route error handling
+          }
         }
-        resolve();
-      } catch (err) {
-        reject(err);
       }
-    };
+      preParsedReq._body = true;
+    }
 
-    res.once('finish', () => {
-      void finish();
-    });
-    res.once('close', () => {
-      void finish();
-    });
-    res.once('error', (err) => {
-      if (!settled) {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = async () => {
+        if (settled) return;
         settled = true;
-        reject(err);
-      }
-    });
+        try {
+          if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(method) && res.statusCode < 400) {
+            await syncBackendToSupabase();
+          }
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      };
 
-    app(req as never, res as never);
-  });
+      res.once('finish', () => {
+        void finish();
+      });
+      res.once('close', () => {
+        void finish();
+      });
+      res.once('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      app(req as never, res as never);
+    });
+  } catch (err) {
+    console.error('Vercel API handler error:', err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: 'Server error processing request. Please try again.' }));
+    }
+  }
 }
